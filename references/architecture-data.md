@@ -54,7 +54,7 @@ Optional installs. An agent may also call the SDK or MCP server directly.
 
 ## 4. MCP server (stdio, deny by default) `src/continuum/mcp/`
 
-Server name: `continuum-mcp` (`server.py:589`). 13 tools, all names prefixed,
+Server name: `continuum-mcp` (`server.py:589`). 14 tools, all names prefixed,
 one per `@mcp.tool`-decorated function in `server.py`.
 
 | Tool (exact name) | Kind | Source |
@@ -67,6 +67,7 @@ one per `@mcp.tool`-decorated function in `server.py`.
 | `continuum_record_summary` | mutating | `server.py:821` |
 | `continuum_record_plan` | mutating | `server.py:886` |
 | `continuum_confirm` | mutating | `server.py:1168` |
+| `continuum_complete_run` | mutating | `server.py:1315` |
 | `continuum_intercept_action` | mutating | `server.py:1238` |
 | `continuum_complete_action` | mutating | `server.py:1446` |
 | `continuum_fail_action` | mutating | `server.py:1479` |
@@ -74,8 +75,7 @@ one per `@mcp.tool`-decorated function in `server.py`.
 | `continuum_compensate_action` | mutating | `server.py:1554` |
 
 Read-only annotation is `ToolAnnotations(read_only_hint=True)`
-(`server.py:618`); mutating is `read_only_hint=False` (`server.py:619`).
-Read-only count = 3, mutating count = 10.
+(`server.py:618`); mutating is `read_only_hint=False` (`server.py:619`). Read-only count = 3, mutating count = 11.
 
 Auth gate (allowlist for mutating tools):
 - Primary env var: `CONTINUUM_MCP_ALLOW` (`authz.py:72`, `POLICY_ENV_VAR`).
@@ -125,7 +125,7 @@ source of truth, and events persist to storage.
 - Append-only, hash-chained: each event stores the digest of the prior event.
 - `EventLog.verify()` re-walks the chain and localizes the first corrupted
   event (`events.py:304`).
-- 57 event types (`EventType` StrEnum, `events.py:46`). Complete list:
+- 60 event types (`EventType` StrEnum, `events.py:46`). Complete list:
 
 ```text
 RUN_STARTED, RUN_COMPLETED, RUN_ABORTED, TASK_UPDATED,
@@ -145,7 +145,8 @@ LIVENESS_RECOVERED, RISK_OBSERVED, AUTHORITY_CONSUMED,
 AUTHORITY_RECONCILED, ATTEMPT_LESSON, TRAJECTORY_REPORT, PLAN_UPSERT,
 PRECOMPACT_HOOK, SUBAGENT_SPAWNED, SUBAGENT_COMPLETED, SUBAGENT_FAILED,
 MEMORY_TOMBSTONED, NOTIFICATION_SENT, NOTIFICATION_FAILED,
-CONSTRAINT_PINS_VERIFIED, CONSTRAINT_PIN_DROPPED
+CONSTRAINT_PINS_VERIFIED, CONSTRAINT_PIN_DROPPED,
+REVIEW_PARKED, REVIEW_BATCH_APPROVED, FATIGUE_SIGNAL_RECORDED
 ```
 
 ---
@@ -296,7 +297,7 @@ gap.
 
 ---
 
-## 15. CLI commands (56) `src/continuum/cli/main.py`
+## 15. CLI commands (57) `src/continuum/cli/main.py`
 
 Every subcommand is registered in `build_parser()` (`cli/main.py:5140`), which
 is the single registry, a verb that is not there is not a command. The full
@@ -306,10 +307,10 @@ set, alphabetically:
 `briefing`, `budget`, `checkpoint`, `compact`, `complete`, `conformance`, `confirm`,
 `daemon`, `dashboard`, `diff`, `doctor`, `events`, `evidence-chain`, `export-evidence`,
 `forget`, `fork`, `gate`,
-`gateway`, `health`, `history`, `hooks`, `impact`, `init`, `inspect`,
+`gateway`, `health`, `history`, `hooks`, `impact`, `import-risks`, `init`, `inspect`,
 `lineage-issue`, `lineage-verify`, `mcp`, `merge`, `notify-test`, `observe`,
 `policy-review`, `precompact`, `provenance`, `reconcile`, `record-plan`,
-`replay`, `report`, `restore`, `resume`, `rewind`, `runs`, `serve`,
+`replay`, `report`, `review`, `restore`, `resume`, `rewind`, `runs`, `serve`,
 `show-contract`, `start`, `status`, `tree`, `tui`, `validate`,
 `verify`, `watch`.
 
@@ -372,7 +373,7 @@ Vertical, tiered. Group boxes by the tiers in section 1.
   - Row 2: State Engine, Checkpoint Manager, Environment
   - Row 3: Validator, Recovery Engine, Security
   - Pill at top-right of the SDK container:
-    "MCP server: deny by default, 13 tools (3 read-only, 10 mutating)".
+    "MCP server: deny by default, 14 tools (3 read-only, 11 mutating)".
 - Fourth tier: two boxes side by side: "Durable Storage (SQLite, WAL)" and
   "External Systems (GitHub, email, APIs)".
 - Bottom tier: one centered box "Resume (bounded recovery context)".

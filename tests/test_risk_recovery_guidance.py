@@ -424,7 +424,7 @@ def test_meltdown_never_anchors_on_a_step_recorded_after_the_cascade() -> None:
     # admitted by the positional branch, it then beat the true pre-cascade
     # step in the ranking on its higher sequence, and the guidance rolled the
     # operator back to work that postdates the failure. Where the plan carries
-    # sequences, those — not the stored order — are the ordering signal, so
+    # sequences, those, not the stored order, are the ordering signal, so
     # the positional branch must stay out of it (issue #2021).
     state = _state(
         _step(
@@ -447,6 +447,30 @@ def test_meltdown_never_anchors_on_a_step_recorded_after_the_cascade() -> None:
         risk_events=[RiskSignal("meltdown", "z_cascade", "ep_cascade_1")], state=state
     )
     assert plan.steps[0].target == "m_fetch_before"
+
+
+def test_meltdown_disables_positional_fallback_when_any_step_carries_order_signals() -> None:
+    # Even when the trigger itself has neither a source_sequence nor ancestors,
+    # a downstream step that depends on the trigger (or carries a sequence)
+    # shows the plan uses real ordering signals, so alphabetical stored order
+    # must not admit that downstream step as a pre-cascade anchor (issue #2021).
+    state = _state(
+        _step(
+            "a_fetch_after",
+            "load fresh snapshots",
+            PlanStepStatus.VERIFIED,
+            evidence=["ev_3"],
+            depends_on=["z_cascade"],
+        ),
+        _step("z_cascade", "fan out the writes", PlanStepStatus.IN_PROGRESS),
+    )
+    plan = plan_repairs(
+        risk_events=[RiskSignal("meltdown", "z_cascade", "ep_cascade_2")], state=state
+    )
+    step = plan.steps[0]
+    assert step.kind is RepairKind.HUMAN_REVIEW
+    assert step.target != "a_fetch_after"
+    assert "no verified fact-gathering step could be located" in step.reason
 
 
 def test_meltdown_never_admits_an_unverified_fact_step() -> None:
