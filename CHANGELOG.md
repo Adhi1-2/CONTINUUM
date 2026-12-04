@@ -6,9 +6,83 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-Test counts: ~4600 collected on a minimal env.
+Test counts: ~5100 collected on a minimal env.
 
 ### Added
+
+- **Unit coverage for models bounded-collection validators, risk-detail clamp, and caused_by known-id checks (#1980).**
+  `tests/test_models.py` covers bounded-list validators (`ConsumedInputs`, `DecisionPayload`,
+  `ActionRecordPayload`), `validate_caused_by` known-id checks, `_risk_detail` folding and
+  depth/key clamps, `_risk_ts` parsing and fallback arms, `AuthorityConsumed` and
+  `AuthorityReconciled` bounds, `TrajectoryReport` digest matching, and semantic state lookups.
+  Tests only, no runtime change.
+- **Coverage for evidence export observation, record-only checkpoint, and
+  verification failure paths (#1989).**
+  `tests/test_interchange_evidence.py` now exports observation event types
+  (`STATE_VALIDATED`, `PERCEPTION_OBSERVED`, `TOOL_COMPLETED`) and asserts the
+  emitted `Observation` primitive carries `observed_at`, exports a checkpoint
+  record stored without its `STATE_CHECKPOINTED` event through
+  `EvidencePrimitive.for_checkpoint` with contiguous sequence numbers, and
+  drives `verify_export` to False on a broken `prev_hash` link, a
+  `content_hash` that disagrees with the recomputed `stable_hash`, and
+  signature inputs `stable_hash` raises on. Tests only, no runtime change.
+- **Coverage for the dashboard's advisory guards, HITL fallbacks, and POST
+  refusals (#1924).**
+  `tests/test_dashboard.py` and `tests/test_dashboard_hitl.py` now drive the
+  advisory panels (`_advisory_trust_html`, `_liveness_html`, `_pins_html`)
+  through projected and stored versions, unfoldable logs, failing reads, and a
+  pin whose marker is missing from the reconstructed context; render the
+  request_human confirm form with and without pending settle rows; tolerate
+  `read_archived_events` and ledger-read failures; exercise GET /runs/ routing
+  (200 and the 404 for unknown runs); cover `serve_dashboard`'s serve-then-close
+  lifecycle; and refuse POSTs with a negative Content-Length, no Content-Length
+  at all, a truncated oversize body, and a body that exceeds the drain limit.
+  The module goes from 49 missed statements to none under these suites. Tests
+  only, no runtime change.
+- **Unit coverage for the LangChain adapter's checkpoint node arms and state
+  converters (#1986).** `tests/test_adapters_langchain.py` now drives
+  `checkpoint_node`'s unidentified-state early return, its fresh-run arm
+  extracting the state from the dict fields, its run-with-events arm
+  projecting the log and capturing the checkpoint, the custom
+  `state_to_semantic` hook, the default extractor's per-field defaults and
+  count parsing, `start_run`'s empty-log backfill and its
+  archive-first-event acceptance after compaction, and
+  `assess_langchain_recovery`. Tests only, no runtime change.
+- **Coverage for checkpoint manager maintenance and recovery degradation (#1987).**
+  `tests/test_checkpoint_manager.py` now covers `clear_resume_pointer` error and
+  success branches, `_mark_corruption_refusal` handling of multiline and existing
+  refusals, `_clean_prefix` sequence validation, `restore` degraded and raising paths
+  under `CorruptedRecord` storage faults, and `prune` normalization with anchor preservation.
+- **Unit coverage for precondition gate merged scans and refusal rendering (#1979).**
+  `tests/test_restore_merge_gate.py` covers merged archive and live stream scans,
+  event type and key filtering, validation fallbacks, and status flipping in
+  `_filtered_depended_for_edit` and `_collect_completions`, cross-run transfer
+  matching by `action_id` in `_cross_depended_for_merge`, human-readable
+  refusal rendering across all three item blocks and empty audit rationales in
+  `render_refusal_text`, preserved summary variants in `render_preserved_summary`
+  and `render_precondition_text`, and internal assertions and anchor conversions in
+  `check_merge_preconditions`. Brings `src/continuum/recovery/gate.py` to 100% coverage.
+- **Unit coverage for trajectory report window fallbacks, shrink loop, and idempotency (#1978).**
+  `tests/test_trajectory_report.py` covers anchor-parsing fallbacks, refusal
+  paths, and empty-run detection in `_last_compaction_window`, archive-merge
+  fallbacks and idempotent short-circuits in `record_trajectory_report` and
+  `maybe_generate_trajectory_report`, the byte-cap shrink loop and digest
+  recomputation in `build_trajectory_report`, and validation fallbacks in
+  the scan helpers (`is_quiet_window`, `_latest_actions`, `_total_attempts`,
+  `_top_failure_types`, `_attempts_in_window`, and `_history_window`). Tests
+  only, bringing `src/continuum/analysis/trajectory_report.py` to 100% coverage.
+- **Unit coverage for ActionLedger budget error and refusal paths (#1977).**
+  `tests/test_budget_drawdown.py` exercises the budget accounting error arms in
+  `ActionLedger`: unreadable or unwritable registries during claim commit and
+  settlement, each step of `_budget_consume_settlement`, `BudgetConfigError`
+  mapping to `LedgerError`, `get_remaining` failure fallback during refusal,
+  and unbounded claims on unhashable argument shapes. Tests only, no runtime
+  change.
+- **Unit coverage for wire-conformance exception arms and schema-probe internals (#1976).**
+  `tests/test_wire_conformance.py` exercises the exception-handling and mismatch
+  failure paths across all twelve wire conformance checks, tests schema-probe
+  key steering and fallback arms, and covers `_WireSpec` and `_example_value`
+  defensive helpers directly. Tests only, no runtime change.
 
 - **Unit coverage for the ledger-anchored authorization id (#1951).**
   `tests/test_idempotency_ledger_resolution.py` drives
@@ -37,6 +111,15 @@ Test counts: ~4600 collected on a minimal env.
   directly from action strings and action objects, forwarding `action_type`
   through `RecoveryEngine` and `GenericAgentAdapter`. Scoped budgets prevent noisy
   external dependencies from exhausting the run-wide recovery ceiling.
+
+- **Reviewer fatigue telemetry and audit events for human oversight (#1411, #1407, #296).**
+  Add reviewer fatigue detection and telemetry for human-in-the-loop oversight.
+  Introduces three audit-grade events (`REVIEW_PARKED`, `REVIEW_BATCH_APPROVED`,
+  `FATIGUE_SIGNAL_RECORDED`) that maintain append-only hash chain integrity.
+  Provides `FatigueContract` to enforce dwell time thresholds and complexity floors,
+  integrating into `ActionLedger.flag_for_review`, `reconcile`, and `reconcile_batch`,
+  CLI `health`, the HITL dashboard, and HTTP sidecar endpoints to surface advisory warnings
+  when rapid rubber-stamped batch approvals occur.
 
 - **Risk-informed recovery assessment emits located repair guidance (#1423).**
   `RecoveryEngine.assess()` already mapped `RISK_OBSERVED` triggers to recovery
@@ -167,6 +250,26 @@ Test counts: ~4600 collected on a minimal env.
   by insertion order. Runs it cannot read are listed in the result's `skipped_runs` so a
   forensic answer never passes as complete when a log was unreadable.
 
+- **Deferred review queue and priority batching for low-risk confirmations (#1410).**
+  Repeated confirmations for low-risk actions during long-running workflows can
+  interrupt agent progress unnecessarily. The recovery engine now provides a
+  durable `ReviewQueue` (`src/continuum/recovery/review_queue.py`) that prioritizes
+  review items by blocker status, consequence and risk score, dependency chain
+  depth, and pending age. Low-risk confirmations are parked without halting
+  execution, while high-risk actions remain immediate blockers. Durable events
+  (`APPROVAL_REQUESTED`, `APPROVAL_GRANTED`, `APPROVAL_REVOKED`) track reviewer
+  decisions in the event log. A new `continuum review <run_id>` CLI subcommand
+  inspects the queue and supports individual (`--approve`) or low-risk batch
+  (`--approve-low-risk`) approvals. The MCP `continuum_confirm` tool buffers
+  low-risk items returning a parked batch status (`actionable=False`) without
+  requiring an operator secret, while strictly refusing immediate high-risk
+  confirmations without credentials. Action requests buffered through MCP are
+  recorded with `EXTERNAL_AGENT` provenance, queue decisions capture
+  `expected_sequence` before reading the item so a racing revocation cannot be
+  overwritten by a later grant, and `Approval.parked` is only sealed into
+  checkpoint and version bodies when it is set, so databases written before
+  this entry still verify their integrity hashes.
+
 - **Recovery-attempt budgets are scoped to the dependency that owns them (#744).**
   `RecoveryLedger` records an optional dependency scope on each attempt, so a
   repeatedly failing integration spends its own allowance instead of the run's:
@@ -188,6 +291,39 @@ Test counts: ~4600 collected on a minimal env.
   the line carries counts and a dependency name only, never arguments, files
   or failure detail. `RecoveryEngine` takes an optional ledger and reads the
   budget read-only; without one every decision is unchanged.
+
+- **External risk-signal feeds can be ingested fail-open (#1425).** A monitoring
+  feed, a SNAGLINE sidecar, a webhook stream, or a background watchdog, is an
+  external witness rather than a gatekeeper, so a feed that crashes, drops its
+  connection, emits torn lines, or sends malformed JSON or undecodable bytes must
+  never crash the agent, wedge the transaction lock, or halt the active run. The
+  new sidecar method `ingest_risks` (`POST /ingest_risks`) and the new
+  `continuum import-risks <run_id> [--file <stream>]` command ingest a
+  newline-delimited stream of risk records, and every record is decoded, parsed,
+  schema-validated and written on its own. Each of those four can fail without
+  affecting the others or the run: the corrupt record is dropped and counted, and
+  the well-formed record after it still lands.
+
+  The drop is classified and reported rather than silent, because the two
+  alternatives the issue rejects are a feed that fails closed and becomes a
+  denial-of-service vector against the agent it monitors, and one that fails
+  silently and leaves operators with no observability into what it cost them.
+  Every call answers with the full accounting: accepted and dropped counts, a
+  per-reason breakdown (`invalid_json`, `not_an_object`, `undecodable_utf8`,
+  `oversized_record`, `schema_validation`, `write_failed`), bounded samples of
+  the first failures, and the sequence of the last record that landed, so a
+  caller can re-batch from there. The batch is capped (default 10000) so a feed
+  faster than the fold cannot grow memory without bound, and a blank line is
+  counted as a separator rather than a corrupt record.
+
+  Two boundaries are what keep a sick feed off the durability plane. Risk events
+  never project (#303) and are stamped `EXTERNAL_MONITOR` at write time, so no
+  volume of garbage a feed sends can leave the log unprojectable, and the
+  observation can never count as verification for the agent it describes. And the
+  HTTP transport now bounds its body read: a caller that declares a body it stops
+  writing is answered 408 and closed instead of holding its handler thread and
+  the write transaction it opened, and a body that is not UTF-8 is answered 400
+  rather than closing the connection with no response at all.
 
 - **The escalation policy that budgets human attention (#1409).** Every action
   the ledger cannot settle on its own becomes `REQUIRES_REVIEW` and interrupts
@@ -280,6 +416,80 @@ Test counts: ~4600 collected on a minimal env.
   `storage.storage_dir`, and degrades gracefully when no dependency budgets
   are configured.
 ### Fixed
+
+- **The StateExtractor seam can carry the trust watermark its base folded
+  with (#2039).** `#1933` seeded the watermark for the two shipped resume
+  paths, but the exported extraction seam laundered the same way with no way
+  to do the right thing: `ExtractionContext` carried no field for the seed,
+  so `DeterministicExtractor.extract` folded onto the base unseeded and fell
+  back to the per-fact approximation, stamping a derived fact appended after
+  a weak non-projecting event DETERMINISTIC where a fresh read of the same
+  log stamped it EXTERNAL_AGENT, breaking the incremental==full invariant on
+  the seam `plugins/seams.py` documents as the extension point.
+  `ExtractionContext` takes an optional `weakest_seed`, which
+  `DeterministicExtractor` passes through to `project_incremental`, and
+  `CompositeExtractor` forwards the accumulated watermark between stages
+  rather than the caller's seed, which the first stage's fold has already
+  weakened further. `weakest_origin_over` is exported from `continuum.state`
+  and `continuum` so a caller holding the log can compute the exact seed next
+  to the seam it feeds. Callers without a log keep today's behaviour; the
+  regression is latent (no in-repo caller passes a base with a non-empty
+  trajectory) but the seam is public API whose docstring advertises the
+  base-plus-tail shape.
+- **Protected calls record their arguments, so semantic replay and fork
+  matching see protected nodes (#2031).** `replayguard.protected_call`
+  claimed with `{}`, while claims opened through `continuum_intercept_action`
+  and `adapters/generic.py` carried the real `arguments`, so two classes of
+  claim for the same kind of work carried different ledger rows. Every
+  consumer that reads `action.arguments` was blind to the protected ones:
+  the semantic replay matching of #1029 scored 0.0 against an empty row for
+  any input, so work that had already completed under `protected_call` was
+  denied as unclaimed, re-routed through intercept, and the side effect fired
+  a second time, the precise ACRFence hazard #1029 exists to stop; and
+  `detect_fork_candidates` (#259) derived identity tokens from an empty dict,
+  so the neighbour scan never saw the resources a protected node touched.
+  `protected_call` now accepts the call's `arguments` (forwarded to `claim`,
+  with the explicit key still the identity, exactly as for an intercept
+  claim) and an optional `similarity` config handed to `evaluate`, and
+  `langgraph_protected_node` records the state fields its identity hash is
+  derived from and accepts `similarity` too. Call sites that pass neither are
+  unchanged.
+- **Reading a config file in a format the layer does not know fails by name
+  (#1992).** `_parse` resolved its per-format refusal wording through a dict
+  lookup *before* the try that guards the read, so an unknown format died as a
+  bare `KeyError` at the lookup itself -- before the `ConfigError` naming it
+  could fire. `read_document("ini", ...)` now raises the same
+  "unknown config format 'ini' (expected one of json, toml, yaml)" refusal
+  `render_document` already raised, so an install into a mis-spelled profile
+  reports the profile name instead of a traceback.
+- **Unreadable-registry guidance command and constraint ID prefix matching (#1969, #1970).**
+  `human_steps_for` in `src/continuum/recovery/guidance.py` now matches the unreadable
+  registry sentinel strictly by equality (`step.target == "registry"`), preventing
+  constraint pin IDs that begin with `registry` (e.g. `registry_write_guard`) from being
+  misidentified as an unreadable constraints file. The rerun guidance instruction now
+  directs the operator to `continuum validate {run_id}` instead of the nonexistent `assess`
+  subcommand.
+- **Drifted post-checkpoint observations now escalate the recovery verdict
+  (#208).** README guarantee #3 says resume "checks file digests, dependency
+  versions, and model identity before saying safe", but the engine's own
+  comment admitted the observation rows were "never a factor in the decision
+  itself": `collect_observations` computed `verified`/`changed`/`missing`
+  correctly and the contract surfaced them, yet a file observed and then
+  tampered with still read `RESUME` with "all state verified against the
+  environment". The hooks run outside model control precisely so a model
+  cannot hide a change to a file it wrote (#210), so a digest that is reported
+  but never enforced fails the one thing it exists to catch. `changed`/`missing`
+  rows now become an `ObservationDrift` the planner turns into an automatic
+  `reconcile_file:<path>` step (sorted after an uncertain external side effect,
+  the file being local and re-readable where an external effect is not) and the
+  engine escalates to `REPAIR_AND_RESUME`, counting changed and missing
+  separately. Each path is judged against its **newest** observation, so a file
+  the hooks recorded twice is not faulted for differing from the record the
+  next logged write replaced; and the 50-row contract cap bounds only what is
+  rendered, never what is compared, so drift cannot be hidden behind a large
+  enough backlog of writes. The engine collects once: the rows the contract
+  shows are the rows the verdict was computed from, instead of two independent
+  reads that could each see a different disk.
 
 - **The daemon's active-run probe and detached startup deadline work on
   server-backed storage (#1855).** The probe gated on `Path(db).exists()`,
@@ -1707,8 +1917,7 @@ Test counts: ~4600 collected on a minimal env.
   Framework Integration documents the CrewAI/AutoGen/Pydantic-AI thin hooks
   and the gateway/OTel fallback seams; the Roadmap marks the dashboard and
   the enforced-durability work complete; test counts are current
-
-  (3,672 collected, ~3,672 passed, ~0 skipped on a minimal env).
+(3,672 collected, ~3,672 passed, ~0 skipped on a minimal env).
   <!-- generated via: pytest --collect-only -q; pytest -q -->
 
 - **Gateway hardening and docs refresh.** The enforcing proxy now refuses
