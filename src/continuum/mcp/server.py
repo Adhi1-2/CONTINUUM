@@ -81,6 +81,7 @@ from continuum.models import (
     EnvResource,
     Origin,
     Run,
+    RunStatus,
     SemanticState,
     UnknownSideEffect,
 )
@@ -625,6 +626,12 @@ def build_server(
     auth = load_auth() if auth is None else auth
     confirm_auth = load_confirm() if confirm_auth is None else confirm_auth
     _reject_reused_confirmation_secret(auth, confirm_auth)
+    # Loaded once per server and shared by confirm_gate and ReviewQueue:
+    # scoring the same action twice against two reads of the file could classify
+    # it differently if the policy changed between reads (issue #1410 review).
+    from continuum.recovery.escalation import load_escalation_policy
+
+    escalation_policy = load_escalation_policy()
     ctx = ContinuumMCP(database, storage=storage)
     server = MCPServer(
         name="continuum-mcp",
@@ -652,7 +659,12 @@ def build_server(
             "clears it. Until then, treat a recorded progress count as a claim to "
             "sanity-check rather than a verified fact, and say so once instead of "
             "stopping work. This matters most before skipping completed units: "
-            "confirm the work really happened rather than trusting the counter."
+            "confirm the work really happened rather than trusting the counter.\n"
+            "\n"
+            "When the goal is met, call continuum_complete_run. That closes the run "
+            "so it stops surfacing as the active one, but it is not a confirmation: "
+            "it lands no REVIEW_CONFIRMED, so any request_human state stays open for "
+            "a human to clear."
         ),
     )
 
@@ -719,6 +731,31 @@ def build_server(
         @functools.wraps(fn)
         def wrapper(*args: Any, ctx: Context | None = None, **kwargs: Any) -> str:
             caller = caller_name(ctx)
+            action_type = kwargs.get("action_type")
+            scope = kwargs.get("scope")
+            expected_model = kwargs.get("expected_model")
+            if action_type and scope is None and expected_model is None:
+                from continuum.recovery.escalation import evaluate_action_risk
+
+                risk = evaluate_action_risk(action_type, kwargs.get("arguments"), escalation_policy)
+                if not risk.immediate:
+                    # A low-risk action buffers into ReviewQueue instead of
+                    # demanding the operator's confirmation secret. The caller
+                    # is still authenticated and authorized exactly like any
+                    # other mutating call: the shared secret and the allowlist
+                    # both apply (issue #1410 review). Only the confirmation
+                    # secret is waived, because a parked item records a request
+                    # a human still has to grant rather than granting one. The
+                    # risk class is not taken from the caller's label:
+                    # evaluate_action_risk scores the recorded action type
+                    # and arguments against the operator's escalation policy,
+                    # and an unrecognised type falls back to the policy default,
+                    # so a caller cannot talk its way past the threshold by
+                    # naming an unweighted action.
+                    with _refusal_reaches_the_caller():
+                        auth.verify(caller, token_from(ctx))
+                        policy.require(caller, fn.__name__)
+                        return fn(*args, **kwargs)
             # Authenticate before authorizing (CodeRabbit review, PR #206):
             # a caller that cannot present the confirmation secret must not
             # be able to probe the allowlist, or receive its contents in the
@@ -1244,8 +1281,53 @@ def build_server(
         run_id: str,
         expected_model: str | None = None,
         scope: list[str] | str | None = None,
+        action_type: str | None = None,
+        arguments: dict[str, Any] | None = None,
+        dependency: str | None = None,
+        dependency_depth: int = 0,
+        batch_id: str | None = None,
     ) -> str:
-        """Record a human confirmation of self-reported state."""
+        """Record a human confirmation or buffer a low-risk action into the review queue."""
+        ctx.storage.get_run(run_id)
+        if action_type is not None:
+            if scope is not None or expected_model is not None:
+                raise ValueError(
+                    "action_type cannot be combined with scope or expected_model: "
+                    "deferred review buffering only enqueues an action request and cannot confirm run state."
+                )
+            from continuum.recovery.review_queue import ReviewQueue
+
+            queue = ReviewQueue(ctx.storage, policy=escalation_policy)
+            item = queue.enqueue(
+                run_id,
+                action_type,
+                arguments=arguments,
+                dependency=dependency,
+                dependency_depth=dependency_depth,
+                batch_id=batch_id,
+                source=AGENT_SOURCE,
+            )
+            if item.parked:
+                return _json(
+                    {
+                        "status": "parked",
+                        "batch_id": item.batch_id or item.review_id,
+                        "review_id": item.review_id,
+                        "actionable": False,
+                        "risk_score": item.risk_score,
+                        "message": "Action buffered in deferred review queue.",
+                    }
+                )
+            return _json(
+                {
+                    "status": "requires_immediate_review",
+                    "review_id": item.review_id,
+                    "actionable": True,
+                    "risk_score": item.risk_score,
+                    "message": "Action exceeds blast radius threshold and requires immediate human confirmation.",
+                }
+            )
+
         # Scope handling (issue #394): normalize to a list of lowercased
         # component names; None or empty means full confirm of both.
         if scope is None:
@@ -1287,6 +1369,77 @@ def build_server(
                 "report": decision.render(),
             }
         )
+
+    # -- completion ------------------------------------------------------- #
+
+    @server.tool(
+        name="continuum_complete_run",
+        description=(
+            "Close a run you have finished. Call this once the goal is met so the "
+            "run stops surfacing as the active one and stops being offered for "
+            "resume on every fresh session. Appends RUN_COMPLETED and flips the "
+            "run to COMPLETED in the same write, clearing the resume pointer.\n\n"
+            "This does NOT confirm your own self-reported state: it lands "
+            "RUN_COMPLETED as an agent-sourced event and emits no "
+            "REVIEW_CONFIRMED, so any self-certification request stays open for a "
+            "human to clear (issue #201). A run already COMPLETED is returned "
+            "unchanged rather than recording a second completion. Mutates the run."
+        ),
+        annotations=mutating,
+    )
+    @guard
+    def continuum_complete_run(run_id: str, summary: str = "") -> str:
+        """Close a run from the agent that finished it."""
+        from continuum.storage import ConcurrentWriteError
+
+        run = ctx.ensure_run(run_id)
+        note: dict[str, Any] = {"closed_by": "agent"}
+        if summary:
+            note["summary"] = summary
+        # The status check and the append must be closed against a concurrent
+        # closer, or two authorized calls can both read an unfinished run and
+        # each record a completion. expected_sequence is the closure: the
+        # second append finds the chain already advanced and raises, so we
+        # re-read the row instead of appending a second RUN_COMPLETED. Bounded,
+        # so a run with an unrelated writer in flight answers rather than spins.
+        for remaining in range(2, -1, -1):
+            if run.status is RunStatus.COMPLETED:
+                return _json(
+                    {
+                        "run_id": run_id,
+                        "status": run.status.value,
+                        "summary": summary,
+                        "already_completed": True,
+                    }
+                )
+            # Agent-sourced on purpose (AGENT_SOURCE, not Origin.HUMAN) and with
+            # no REVIEW_CONFIRMED: an agent may say its work is *done* (a fact
+            # about the world it just finished), but must not vouch for its own
+            # self-reported goal or progress (issue #201). The append flips the
+            # run row and clears the resume pointer itself
+            # (SQLiteStorage._complete_run), so this single write is the whole
+            # close.
+            try:
+                ctx.storage.append_event(
+                    run_id,
+                    EventType.RUN_COMPLETED,
+                    note,
+                    expected_sequence=ctx.storage.last_sequence(run_id),
+                    source=AGENT_SOURCE,
+                )
+            except ConcurrentWriteError:
+                run = ctx.storage.get_run(run_id)
+                if not remaining:
+                    raise
+                continue
+            return _json(
+                {
+                    "run_id": run_id,
+                    "status": ctx.storage.get_run(run_id).status.value,
+                    "summary": summary,
+                }
+            )
+        raise AssertionError("unreachable: the loop either returns or raises")
 
     # -- side effects ----------------------------------------------------- #
 

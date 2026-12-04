@@ -30,7 +30,7 @@ import re
 import sqlite3
 import stat
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -1337,15 +1337,33 @@ def cmd_health(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
     except Exception:
         trajectory_payload = None
         trajectory_text = ""
+    # Reviewer fatigue (issue #1411): advisory only, same rule as the score
+    # above. A warning here never gates a resume, because blocking a fast
+    # approval would deadlock the emergency operation that needed it; the
+    # warning is what an operator reads, and the evidence stays in the log.
+    fatigue_payload = None
+    fatigue_text = ""
+    try:
+        from continuum.recovery.fatigue import advisory_text, fatigue_advisory
+
+        fatigue_payload = fatigue_advisory(storage, run_id)
+        rendered_fatigue = advisory_text(fatigue_payload)
+        if rendered_fatigue:
+            fatigue_text = "\n" + rendered_fatigue
+    except Exception as exc:
+        fatigue_payload = {"status": "unavailable", "error": str(exc)}
+        fatigue_text = f"\nReviewer fatigue: unavailable ({exc})."
     payload = {"run_id": run_id, "advisory": advisory}
     if trajectory_payload is not None:
         payload["trajectory_report"] = trajectory_payload
+    if fatigue_payload is not None:
+        payload["reviewer_fatigue"] = fatigue_payload
     _emit(
         payload,
         f"trust_score: {advisory['trust_score']} "
         f"(role={advisory['breakdown']['role']} "
         f"goal={advisory['breakdown']['goal']} "
-        f"evidence={advisory['breakdown']['evidence']})" + trajectory_text,
+        f"evidence={advisory['breakdown']['evidence']})" + trajectory_text + fatigue_text,
         as_json=args.json,
         stream=out,
         palette=getattr(args, "_palette", None),
@@ -1893,6 +1911,145 @@ def cmd_confirm(args: argparse.Namespace, storage: Storage, out: Any, err: Any) 
     return exit_code_for(decision.mode)
 
 
+def cmd_review(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
+    """Deferred review queue and priority batching for confirmations (issue #1410).
+
+    Lists ranked pending reviews, bulk-approves low-risk parked items,
+    or clears individual review items.
+    """
+    from continuum.recovery.escalation import load_escalation_policy
+    from continuum.recovery.review_queue import ReviewQueue
+
+    storage.get_run(args.run_id)  # raises RunNotFound -> ExitCode.NOT_FOUND
+
+    policy_path = Path(args.policy) if getattr(args, "policy", None) else None
+    policy = load_escalation_policy(policy_path)
+    queue = ReviewQueue(storage, policy=policy)
+
+    approve_id = getattr(args, "approve", None)
+    revoke_id = getattr(args, "revoke", None)
+    approve_low_risk = getattr(args, "approve_low_risk", False)
+    reviewer = getattr(args, "reviewer", None) or "operator"
+    reason = getattr(args, "reason", None)
+
+    action_count = sum(bool(x) for x in (approve_id, revoke_id, approve_low_risk))
+    if action_count > 1:
+        print("error: --approve, --revoke, and --approve-low-risk are mutually exclusive", file=err)
+        return ExitCode.ERROR
+
+    if revoke_id:
+        item = queue.get_item(args.run_id, revoke_id)
+        if item is None:
+            print(f"error: review item {revoke_id!r} not found for run {args.run_id!r}", file=err)
+            return ExitCode.NOT_FOUND
+        if item.status == "revoked":
+            print(
+                f"error: review item {revoke_id!r} is already revoked for run {args.run_id!r}",
+                file=err,
+            )
+            return ExitCode.ERROR
+        revoked = queue.revoke(args.run_id, revoke_id, revoker=reviewer, reason=reason)
+        payload = {
+            "run_id": args.run_id,
+            "review_id": revoke_id,
+            "status": "revoked",
+            "revoked_by": reviewer,
+            "reason": reason or "revoked via review queue",
+            "item": revoked.to_dict(),
+        }
+        text = f"Revoked review item '{revoke_id}' for run '{args.run_id}' (reviewer: {reviewer})."
+        _emit(payload, text, as_json=args.json, stream=out, palette=getattr(args, "_palette", None))
+        return ExitCode.OK
+
+    if approve_id:
+        item = queue.get_item(args.run_id, approve_id)
+        if item is None:
+            print(f"error: review item {approve_id!r} not found for run {args.run_id!r}", file=err)
+            return ExitCode.NOT_FOUND
+        if not item.is_pending:
+            print(
+                f"error: review item {approve_id!r} is already {item.status}, "
+                f"nothing to approve for run {args.run_id!r}",
+                file=err,
+            )
+            return ExitCode.ERROR
+        approved = queue.approve(args.run_id, approve_id, reviewer=reviewer)
+        payload = {
+            "run_id": args.run_id,
+            "review_id": approve_id,
+            "status": "approved",
+            "approved_by": reviewer,
+            "item": approved.to_dict(),
+        }
+        text = (
+            f"Approved review item '{approve_id}' for run '{args.run_id}' (reviewer: {reviewer})."
+        )
+        _emit(payload, text, as_json=args.json, stream=out, palette=getattr(args, "_palette", None))
+        return ExitCode.OK
+
+    if approve_low_risk:
+        threshold = getattr(args, "threshold", None)
+        effective_threshold = (
+            threshold if threshold is not None else float(policy.get("blast_radius_threshold", 0.8))
+        )
+        approved_items = queue.approve_low_risk(args.run_id, max_risk=threshold, reviewer=reviewer)
+        payload = {
+            "run_id": args.run_id,
+            "approved_count": len(approved_items),
+            "threshold": effective_threshold,
+            "items": [it.to_dict() for it in approved_items],
+        }
+        if approved_items:
+            ids_str = ", ".join(it.review_id for it in approved_items)
+            text = (
+                f"Approved {len(approved_items)} low-risk review items for run '{args.run_id}' "
+                f"(threshold <= {effective_threshold:.2f}): {ids_str}"
+            )
+        else:
+            text = (
+                f"No pending low-risk review items to approve for run '{args.run_id}' "
+                f"(threshold <= {effective_threshold:.2f})."
+            )
+        _emit(payload, text, as_json=args.json, stream=out, palette=getattr(args, "_palette", None))
+        return ExitCode.OK
+
+    # Default: display ranked table of pending reviews with risk scores
+    pending = queue.list_pending(args.run_id)
+    payload = {
+        "run_id": args.run_id,
+        "pending_count": len(pending),
+        "immediate_count": sum(1 for it in pending if it.immediate),
+        "parked_count": sum(1 for it in pending if not it.immediate),
+        "items": [it.to_dict() for it in pending],
+    }
+
+    if not pending:
+        text = f"No pending reviews for run '{args.run_id}'."
+    else:
+        lines = [
+            f"Pending reviews for run '{args.run_id}' ({len(pending)} item{'s' if len(pending) != 1 else ''}):",
+            "",
+            f"{'ID':<36} {'ACTION':<15} {'RISK':<6} {'TYPE':<10} {'DEPTH':<6} {'STATUS':<8} {'CREATED'}",
+            f"{'-' * 36} {'-' * 15} {'-' * 6} {'-' * 10} {'-' * 6} {'-' * 8} {'-' * 20}",
+        ]
+        for it in pending:
+            item_type = "immediate" if it.immediate else "parked"
+            created_str = (
+                it.created_at.strftime("%Y-%m-%d %H:%M:%S")
+                if isinstance(it.created_at, datetime)
+                else str(it.created_at)[:19]
+            )
+            disp_id = it.review_id
+            lines.append(
+                f"{disp_id:<36} {it.action_type:<15} {it.risk_score:<6.2f} {item_type:<10} "
+                f"{it.dependency_depth:<6} {it.status:<8} {created_str}"
+            )
+        text = "\n".join(lines)
+
+    _emit(payload, text, as_json=args.json, stream=out, palette=getattr(args, "_palette", None))
+    return ExitCode.OK
+
+
 def cmd_budget(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
     """Report retry-budget usage per action type (issue #240), per
     authorization (issue #413), and per dependency (issue #1460). Read-only."""
@@ -2238,12 +2395,17 @@ def cmd_compact(args: argparse.Namespace, storage: Storage, out: Any, err: Any) 
 def cmd_complete(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
     """Close a run as done, from the keyboard (the maintainer's escape hatch).
 
-    Found missing during live testing: MCP-driven runs close via
-    RUN_COMPLETED events from adapters, but there was no way to finish a run
-    from the CLI, so finished work kept surfacing as the active run and
-    hijacked every fresh session's resume. This appends REVIEW_CONFIRMED
-    plus RUN_COMPLETED (both Origin.HUMAN, so they clear self-certification
-    gates) and flips the run row to COMPLETED.
+    Appends REVIEW_CONFIRMED plus RUN_COMPLETED (both Origin.HUMAN, so they
+    clear self-certification gates). The RUN_COMPLETED append also flips the
+    run row to COMPLETED in the same transaction
+    (``SQLiteStorage._complete_run``), and the resume pointer is unlinked only
+    after that transaction commits. The clear is a filesystem unlink, not a
+    statement in the transaction, and it is idempotent, so a close that fails
+    to commit cannot have taken the still-active run's banner down with it.
+    Either way a closed run stops being ``get_active_run``'s answer and
+    stops hijacking fresh sessions' resume banner no matter who appended it -
+    the CLI, the dashboard button, the TUI, or the ``continuum_complete_run``
+    MCP tool an agent uses to close its own run.
     """
     run = storage.get_run(args.run_id)  # raises RunNotFound -> NOT_FOUND
     if run.status is RunStatus.COMPLETED:
@@ -2267,10 +2429,10 @@ def cmd_complete(args: argparse.Namespace, storage: Storage, out: Any, err: Any)
     # button (issue #1153): one helper, so the three surfaces cannot drift
     # apart and a run closed from any of them stops hijacking the next
     # session's resume.
-    updated = close_run(storage, args.run_id, closed_by="cli", summary=args.summary or "")
+    completed = close_run(storage, args.run_id, closed_by="cli", summary=args.summary or "")
     payload = {
         "run_id": args.run_id,
-        "status": updated.status.value,
+        "status": completed.status.value,
         "summary": args.summary or "",
     }
     _emit(
@@ -2861,6 +3023,108 @@ def cmd_evidence_chain(args: argparse.Namespace, storage: Storage, out: Any, err
         palette=getattr(args, "_palette", None),
     )
     return ExitCode.OK
+
+
+def cmd_import_risks(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
+    """Ingest a newline-delimited risk-signal stream, fail-open (issue #1425).
+
+    Reads a SNAGLINE stream -- one JSON risk record per line -- and appends each
+    record that parses as a ``RISK_OBSERVED`` event. A monitoring feed is an
+    external witness, not a gatekeeper: torn lines, binary garbage and records
+    the schema refuses are counted and dropped without aborting the import, and
+    without ever touching the run's transaction, so a sick feed cannot degrade
+    the run it is reporting on.
+
+    The stream comes from ``--file`` or stdin, and the batch cap keeps a feed
+    faster than the fold from growing memory without bound. Corruption never
+    costs the exit code: a pipeline pulling a risk stream in the background
+    stays green while the drops are surfaced in the summary. Only operator
+    mistakes -- a missing file, a run that does not exist -- are exit codes.
+    """
+    from continuum.recovery.risk import DEFAULT_RISK_BATCH_LIMIT, ingest_risk_stream
+
+    # A stream for a run that does not exist has nowhere to go: the events would
+    # land on an event log with no RUN_STARTED, and every projecting surface for
+    # that run would then refuse it. The sidecar endpoint refuses the same call
+    # for the same reason.
+    storage.get_run(args.run_id)
+
+    if args.file is not None:
+        path = Path(args.file)
+        if not path.is_file():
+            raise FileNotFoundError(str(path))
+        stream: Iterator[Any] = _record_lines(path)
+    else:
+        stream = _stdin_lines(sys.stdin)
+
+    # ``--limit 0`` lifts the cap rather than refusing every record: an operator
+    # replaying an archived stream knows the batch is bounded by the file itself.
+    raw_limit = args.limit
+    if raw_limit is not None and raw_limit < 0:
+        print(f"--limit must be non-negative (got {raw_limit})", file=err)
+        return 1
+    if raw_limit is None:
+        limit: int | None = DEFAULT_RISK_BATCH_LIMIT
+    elif raw_limit == 0:
+        limit = None
+    else:
+        limit = raw_limit
+
+    summary = ingest_risk_stream(storage, args.run_id, stream, limit=limit)
+
+    accepted = int(summary["accepted"])
+    dropped = int(summary["dropped"])
+    skipped = int(summary["skipped"])
+    _emit(
+        summary,
+        (
+            f"Imported {accepted} risk signal(s) into {args.run_id}"
+            f" ({dropped} dropped, {skipped} blank)"
+            + ("; batch capped, more records remain" if summary["truncated"] else "")
+        ),
+        as_json=args.json,
+        stream=out,
+        palette=getattr(args, "_palette", None),
+    )
+    if dropped:
+        by_reason = summary["dropped_by_reason"]
+        breakdown = ", ".join(f"{k}={v}" for k, v in sorted(by_reason.items())) or "unclassified"
+        print(
+            f"warning: dropped {dropped} of {accepted + dropped} risk record(s): {breakdown}",
+            file=err,
+        )
+        for sample in summary["dropped_samples"]:
+            print(f"  {sample['reason']}: {sample['message']}", file=err)
+    return ExitCode.OK
+
+
+def _record_lines(path: Path) -> Iterator[bytes]:
+    """Yield a file's lines as bytes, so a bad byte kills its own line only.
+
+    Decoding the whole file at once lets one undecodable byte anywhere in a
+    million-line stream take the entire import down with it; decoding per line
+    keeps the failure local to the record that caused it, which is the whole
+    point of importing a feed fail-open (issue #1425).
+    """
+    with path.open("rb") as handle:
+        yield from handle
+
+
+def _stdin_lines(stdin: Any) -> Iterator[Any]:
+    """Yield stdin's lines lazily, as bytes when the binary view exists.
+
+    The binary view is what makes an undecodable byte a per-record problem: a
+    text-mode stdin decodes during iteration, so one bad byte takes the whole
+    loop down with it, while bytes let :func:`_decode_record` blame the line it
+    came from. Real stdin has ``.buffer``; a stream without it (a test double,
+    a redirected file) is iterated as text instead, and its lines take the same
+    path one level up.
+    """
+    buffer = getattr(stdin, "buffer", None)
+    if buffer is not None:
+        yield from buffer
+        return
+    yield from stdin
 
 
 def cmd_briefing(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
@@ -4736,7 +5000,7 @@ def cmd_forget(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
     """
     tenant = getattr(args, "tenant", None)
     if not tenant or not str(tenant).strip():
-        print("error: --tenant is required and must be non-empty", file=out)
+        print("error: --tenant is required and must be non-empty", file=err)
         return ExitCode.ERROR
     tenant = str(tenant).strip()
     reason = getattr(args, "reason", "") or ""
@@ -4763,7 +5027,7 @@ def cmd_forget(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
         try:
             storage.get_run(run_filter)
         except Exception as exc:
-            print(f"error: {exc}", file=out)
+            print(f"error: {exc}", file=err)
             return ExitCode.NOT_FOUND
     hits = storage.enumerate_tenant_memory(tenant, run_id=run_filter)
     record_keys = {hit["record_key"] for hit in hits}
@@ -4803,7 +5067,7 @@ def cmd_forget(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
             try:
                 storage.get_run(target_run_id)
             except Exception as exc:
-                print(f"error: target run {target_run_id!r} not found: {exc}", file=out)
+                print(f"error: target run {target_run_id!r} not found: {exc}", file=err)
                 return ExitCode.NOT_FOUND
             # Hashes are kept, plaintext record_keys are in the tombstone payload
             # but the historical chain retains hashes, so verify() stays intact.
@@ -5759,6 +6023,53 @@ def build_parser() -> argparse.ArgumentParser:
         help="confirm only these components (default: goal and progress).",
     )
 
+    review = with_run(
+        add(
+            "review",
+            cmd_review,
+            "Deferred review queue and priority batching for confirmations.",
+        )
+    )
+    review.add_argument(
+        "--approve",
+        metavar="REVIEW_ID",
+        default=None,
+        help="approve an individual review item by id.",
+    )
+    review.add_argument(
+        "--revoke",
+        metavar="REVIEW_ID",
+        default=None,
+        help="revoke a review item by id.",
+    )
+    review.add_argument(
+        "--reason",
+        default=None,
+        help="reason for revoking a review item.",
+    )
+    review.add_argument(
+        "--approve-low-risk",
+        action="store_true",
+        dest="approve_low_risk",
+        help="bulk-approve all pending items at or below the risk threshold.",
+    )
+    review.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="maximum risk score for --approve-low-risk (default: blast radius threshold).",
+    )
+    review.add_argument(
+        "--reviewer",
+        default="operator",
+        help="reviewer identity to record on approval (default: operator).",
+    )
+    review.add_argument(
+        "--policy",
+        default=None,
+        help="path to escalation policy file (default: .continuum/escalation.json).",
+    )
+
     complete = with_run(add("complete", cmd_complete, "Close a run as done. Mutates storage."))
     complete.add_argument("--summary", default=None, help="one-line closing note.")
 
@@ -6093,6 +6404,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--write-pid",
         action="store_true",
         help=argparse.SUPPRESS,
+    )
+
+    import_risks = with_run(
+        add(
+            "import-risks",
+            cmd_import_risks,
+            "Ingest a newline-delimited risk-signal stream. Mutates storage.",
+        )
+    )
+    import_risks.add_argument(
+        "--file",
+        default=None,
+        help="JSONL stream to read (default: stdin).",
+    )
+    import_risks.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="cap on records read from the batch (default: 10000; 0 for no cap).",
     )
 
     gateway_cmd = add(
