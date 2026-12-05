@@ -3582,10 +3582,12 @@ def cmd_precompact(args: argparse.Namespace, storage: Storage, out: Any, err: An
 
 def cmd_gateway(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
     """Run the enforcing HTTP gateway (issue #213 seam 4). Long-running."""
+    from continuum.gate import load_gate_authorizations, load_gate_config
     from continuum.gateway import (
         DEFAULT_GATEWAY_CONFIG_PATH,
         GatewayConfigError,
         GatewayServer,
+        load_gateway_audit_config,
         load_gateway_config,
         load_gateway_tenant,
     )
@@ -3605,10 +3607,25 @@ def cmd_gateway(args: argparse.Namespace, storage: Storage, out: Any, err: Any) 
         return ExitCode.ERROR
 
     bound_tenant = getattr(args, "tenant", None) or load_gateway_tenant(config_path)
+    audit_events = load_gateway_audit_config(config_path)
+    gate_cfg_path = Path(DEFAULT_GATE_CONFIG_PATH)
+    gate_tools = load_gate_config(gate_cfg_path)
+    gate_authz = load_gate_authorizations(gate_cfg_path)
+    has_method_rules = bool(gate_authz) or any(
+        isinstance(spec, dict) and spec.get("allowed_methods") is not None
+        for spec in (gate_tools or {}).values()
+    )
     active = storage.get_active_run()
     run_id = args.run_id or (active.run_id if active else None)
     server = GatewayServer(
-        lambda: open_storage(args.db), run_id, routes, port=args.port, bound_tenant=bound_tenant
+        lambda: open_storage(args.db),
+        run_id,
+        routes,
+        port=args.port,
+        bound_tenant=bound_tenant,
+        gate_config=gate_tools if has_method_rules else None,
+        authorizations=gate_authz if has_method_rules else None,
+        audit_events=audit_events,
     )
     print(
         f"CONTINUUM gateway listening on 127.0.0.1:{server.port} "

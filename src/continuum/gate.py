@@ -39,6 +39,7 @@ from continuum.actions.idempotency import idempotency_key
 from continuum.events import EventType
 
 __all__ = [
+    "DEFAULT_ALLOWED_METHODS",
     "DEFAULT_GATE_CONFIG_PATH",
     "Decision",
     "GateConfigError",
@@ -49,6 +50,8 @@ __all__ = [
     "is_memory_key",
     "split_memory_key",
     "load_gate_config",
+    "load_gate_authorizations",
+    "authorize_method",
     "normalize_key_value",
     "render_key",
     "derive_memory_key",
@@ -59,6 +62,9 @@ __all__ = [
     "find_consumed_authority",
     "consumed_authority_reason",
 ]
+
+#: Safe read-only HTTP method default for per-method authorization.
+DEFAULT_ALLOWED_METHODS = ("GET",)
 
 #: Where the gate configuration lives, relative to the project root the hook
 #: runs in. JSON, matching the existing ``.continuum/mcp-policy.json``
@@ -268,20 +274,19 @@ def split_memory_key(rendered: str) -> tuple[str, str] | None:
     return parts[2], ":".join(parts[3:])
 
 
-def load_gate_config(path: Path) -> dict[str, dict[str, Any]] | None:
-    """Read the gate registry. Returns None when no configuration exists.
+def _validate_allowed_methods(location: Path, owner: str, raw_methods: Any) -> tuple[str, ...]:
+    if not isinstance(raw_methods, list) or not raw_methods or not all(
+        isinstance(m, str) and m.strip() for m in raw_methods
+    ):
+        raise GateConfigError(
+            f"{location}: {owner} 'allowed_methods' must be a non-empty list of HTTP method names"
+        )
+    return tuple(m.strip().upper() for m in raw_methods)
 
-    A missing file means "no gate configured", which is distinct from a file
-    that exists and is broken: the latter raises rather than degrading into
-    silently passing every call.
-    """
+
+def _read_raw_gate_config(path: Path) -> tuple[dict[str, Any], Path] | None:
     if not path.exists():
         return None
-    # Resolved once, and used by every message below. The point of #333 is that
-    # an operator debugging a gate refusal needs to know which file to open, and
-    # the relative form depends on the cwd of whatever invoked the hook. Two of
-    # these four messages were still relative, so the same error could name the
-    # file two different ways depending on which validation tripped.
     location = path.resolve()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -295,11 +300,10 @@ def load_gate_config(path: Path) -> dict[str, dict[str, Any]] | None:
             raise GateConfigError(f"{location}: tool {tool!r} needs a string 'key_template'")
         if spec.get("action_type") is not None and not isinstance(spec.get("action_type"), str):
             raise GateConfigError(f"{location}: tool {tool!r} 'action_type' must be a string")
+        if spec.get("allowed_methods") is not None:
+            _validate_allowed_methods(location, f"tool {tool!r}", spec["allowed_methods"])
         raw_similarity = spec.get("similarity")
         if raw_similarity is not None:
-            # Validated here rather than at classify time so a typo in the
-            # registry breaks the gate loudly on the next call instead of
-            # silently degrading every classification for that tool (#1029).
             from continuum.replay_similarity import similarity_backend
 
             try:
@@ -332,7 +336,98 @@ def load_gate_config(path: Path) -> dict[str, dict[str, Any]] | None:
                     f"{location}: tool {tool!r} memory template {template!r} "
                     f"must include placeholders {required_fields}, missing {missing}"
                 )
-    return tools
+    raw_auth = raw.get("authorizations")
+    if raw_auth is not None:
+        if not isinstance(raw_auth, dict):
+            raise GateConfigError(f"{location}: 'authorizations' must be a mapping")
+        for auth_key, auth_spec in raw_auth.items():
+            if not isinstance(auth_spec, dict):
+                raise GateConfigError(
+                    f"{location}: authorization {auth_key!r} must be an object"
+                )
+            if auth_spec.get("allowed_methods") is not None:
+                _validate_allowed_methods(
+                    location,
+                    f"authorization {auth_key!r}",
+                    auth_spec["allowed_methods"],
+                )
+    return raw, location
+
+
+def load_gate_config(path: Path) -> dict[str, dict[str, Any]] | None:
+    """Read the gate registry. Returns None when no configuration exists.
+
+    A missing file means "no gate configured", which is distinct from a file
+    that exists and is broken: the latter raises rather than degrading into
+    silently passing every call.
+    """
+    loaded = _read_raw_gate_config(path)
+    if loaded is None:
+        return None
+    raw, _ = loaded
+    return dict(raw.get("tools") or {})
+
+
+def load_gate_authorizations(path: Path) -> dict[str, dict[str, Any]]:
+    """Load optional per-authorization ``allowed_methods`` rules from gate config."""
+    loaded = _read_raw_gate_config(path)
+    if loaded is None:
+        return {}
+    raw, _ = loaded
+    auth = raw.get("authorizations")
+    return dict(auth) if isinstance(auth, dict) else {}
+
+
+def authorize_method(
+    config: Mapping[str, Any] | None,
+    target: str,
+    method: str,
+    *,
+    authorization_id: str | None = None,
+    authorizations: Mapping[str, Any] | None = None,
+    default_methods: tuple[str, ...] = DEFAULT_ALLOWED_METHODS,
+) -> Decision:
+    """Enforce per-method authorization for one tool or authorization bucket.
+
+    Defaults to ``GET`` only unless ``allowed_methods`` explicitly opts into
+    mutating HTTP methods.
+    """
+    normalized_method = str(method).strip().upper()
+    allowed: tuple[str, ...] | None = None
+
+    auth_map = authorizations
+    if auth_map is None and isinstance(config, Mapping) and isinstance(config.get("authorizations"), Mapping):
+        auth_map = config["authorizations"]
+    tools_map = (
+        config["tools"]
+        if isinstance(config, Mapping) and isinstance(config.get("tools"), Mapping)
+        else config
+    )
+
+    if isinstance(auth_map, Mapping):
+        for lookup in (authorization_id, target):
+            if lookup and isinstance(auth_map.get(lookup), Mapping):
+                entry = auth_map[lookup]
+                raw_allowed = entry.get("allowed_methods")
+                if isinstance(raw_allowed, (list, tuple)):
+                    allowed = tuple(str(m).strip().upper() for m in raw_allowed)
+                    break
+
+    if allowed is None and isinstance(tools_map, Mapping):
+        spec = tools_map.get(target)
+        if isinstance(spec, Mapping):
+            raw_allowed = spec.get("allowed_methods")
+            if isinstance(raw_allowed, (list, tuple)):
+                allowed = tuple(str(m).strip().upper() for m in raw_allowed)
+
+    effective_allowed = allowed if allowed is not None else tuple(m.upper() for m in default_methods)
+    if normalized_method not in effective_allowed:
+        return Decision(
+            False,
+            f"method {normalized_method!r} is not permitted for {target!r} "
+            f"(allowed_methods: {list(effective_allowed)})",
+        )
+    return Decision(True, f"method {normalized_method!r} permitted for {target!r}")
 
 
 def normalize_key_value(value: Any) -> Any:
@@ -435,6 +530,8 @@ def decide(
     actions_by_key: Mapping[str, Any],
     storage: Any | None = None,
     consumed_authorities: Mapping[str, Any] | None = None,
+    method: str | None = None,
+    authorizations: Mapping[str, Any] | None = None,
 ) -> Decision:
     """Decide whether one tool call may proceed.
 
@@ -445,7 +542,9 @@ def decide(
     lookup via the ledger's ``action_index`` also denies a duplicate that
     was completed in another run, which is the cross-run tenancy guarantee
     for memory writes (issue #565). Authority resurrection is also checked
-    when ``consumed_authorities`` is supplied (issue #289b).
+    when ``consumed_authorities`` is supplied (issue #289b). When ``method``
+    is supplied alongside per-method authorization rules, ``authorize_method``
+    enforces ``GET``-only by default unless mutating methods are opted in.
     """
     # Authority resurrection check (issue #289b): if any string value in the
     # tool input matches a consumed authority, refuse before any ledger check.
@@ -465,6 +564,16 @@ def decide(
     spec = config.get(tool_name)
     if spec is None:
         return Decision(True, "tool is not gated")
+
+    if method is not None and (spec.get("allowed_methods") is not None or authorizations is not None):
+        method_decision = authorize_method(
+            config,
+            tool_name,
+            method,
+            authorizations=authorizations,
+        )
+        if not method_decision.allow:
+            return method_decision
 
     action_type = spec.get("action_type") or tool_name
     try:
