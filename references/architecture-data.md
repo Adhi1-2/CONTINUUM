@@ -7,9 +7,7 @@ is inferred or idealized.
 
 Line numbers move with every refactor, so the symbol is the durable citation
 (`checkpoint/policy.py:ManualPolicy` survives a file edit; `:130` does not).
-Counts are not left to prose alone: the countable claims here — CLI commands,
-MCP tools, event types, action states, checkpoint policies, recovery modes —
-are asserted against the live code by `tests/test_architecture_data_doc.py`.
+Counts are not left to prose alone: the countable claims here (CLI commands, MCP tools, event types, action states, checkpoint policies, recovery modes) are asserted against the live code by `tests/test_architecture_data_doc.py`.
 That test fails if either side drifts, so a stale count now blocks CI rather
 than silently misleading a reader.
 
@@ -233,8 +231,8 @@ Precedence string (most cautious wins):
 
 Repairs are ordered by dependency, never discovery, and the order is
 `_ORDER` (`recovery/planner.py:74`), which ranks `RepairKind`: repair the log
-itself first — until the fold can run again, nothing else about the run can
-even be assessed — then reconcile an uncertain side effect, then re-pin a
+itself first (until the fold can run again, nothing else about the run can
+even be assessed), then reconcile an uncertain side effect, then re-pin a
 dependency, then re-derive its evidence and findings. The contract names
 exactly one next allowed action and is sealed with an integrity hash. The
 engine is read-only: it computes a decision without mutating the run.
@@ -297,7 +295,7 @@ gap.
 
 ---
 
-## 15. CLI commands (57) `src/continuum/cli/main.py`
+## 15. CLI commands (58) `src/continuum/cli/main.py`
 
 Every subcommand is registered in `build_parser()` (`cli/main.py:5140`), which
 is the single registry, a verb that is not there is not a command. The full
