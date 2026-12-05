@@ -344,3 +344,90 @@ exist per adapter: `examples/crash_recovery_agent.py` (generic), `examples/langc
 `langgraph_available`, `openai_agents_available`, and `langchain_available` are
 booleans reflecting whether the optional dependency is importable. Importing an
 adapter whose dependency is missing raises at construction, not at import.
+
+## Thin hook adapters
+
+Three further production frameworks are covered with no class adapter at all. Each one already exposes a tool-call interception surface, so `src/continuum/adapters/thin.py` registers on that surface instead of wrapping the framework:
+
+| Framework | Interception surface | Entry point |
+|:--|:--|:--|
+| CrewAI | global before/after tool-call hooks (`crewai.hooks`) | `install_crewai_hooks(storage, run_id)` |
+| AutoGen core | `FunctionTool.run_json` wrapped in place | `wrap_autogen_tool(tool, storage, run_id)` |
+| Pydantic AI | async Hooks capability | `Agent(capabilities=[wrap_pydantic_ai_hooks(storage, run_id)])` |
+
+All three route through one shared `ContinuumToolGuard`: claim in the action ledger before the tool executes, settle after it returns or raises. They write ledger events only and never semantic state, so nothing here is checkpointed or restored; pair them with the MCP tools or one of the adapters above when the run also needs recoverable state.
+
+Framework imports stay lazy, so importing `thin.py` costs nothing when none of the three is installed. `install_crewai_hooks` raises `ImportError` with an install hint when `crewai` is absent, since it has a global registry to bind to; the AutoGen and Pydantic AI entry points take an object you already built, so they need no import and perform no availability check. `crewai_available()`, `autogen_available()` and `pydantic_ai_available()` answer the question with `importlib.util.find_spec`, so a probe does not construct anything.
+
+Provenance is honest about who acted: `thin.py` stamps its `ActionLedger` with `source=EXTERNAL_AGENT` by default, so the side effects it records land as `source=external_agent`. Reading the log back after one claim and completion shows it:
+
+```text
+2  ACTION_RECORDED  source=external_agent
+3  ACTION_RECORDED  source=external_agent
+```
+
+So a thin-adapter run is held for review the same way an OpenAI-adapter or MCP-reported run is (see Provenance below): its work is treated as agent-reported, not trusted-deterministic. Pass `source=Origin.DETERMINISTIC` to the guard only when an integration genuinely is deterministic.
+
+### CrewAI
+
+`install_crewai_hooks` registers one before hook and one after hook and returns an uninstaller:
+
+```python
+from continuum.adapters.thin import install_crewai_hooks
+
+uninstall = install_crewai_hooks(store, "crew1", action_types={"send_invoice"})
+try:
+    crew.kickoff()
+finally:
+    uninstall()
+```
+
+The CrewAI registry is process-global, so the returned callable is how you scope tracking to one crew run (tests and long-lived processes need it; a one-shot script can drop it). `action_types` filters by tool name and lets untracked tools pass through untouched: pass `None` to track every tool call. The before hook never blocks a call, and the after hook leaves the tool's result unmodified, so installing the hooks cannot change what the crew produces. A tool that reports an error settles the claim as failed instead of completed.
+
+### AutoGen core
+
+`wrap_autogen_tool` replaces the tool's execution entry point in place and hands back the same instance, so agent construction code does not change:
+
+```python
+from continuum.adapters.thin import wrap_autogen_tool
+
+tool = FunctionTool(send_invoice, description="Send an invoice")
+wrap_autogen_tool(tool, store, "ag1")  # same object, now intercepted
+```
+
+Wrapping `run_json` covers every execution of that tool, including calls the model makes through an agent you did not build. The replacement keeps the framework's own signature, which is a coroutine function in AutoGen core, so calling code awaits it exactly as before and the claim brackets the real execution rather than the call that returns the coroutine. An exception from the tool is recorded as a certain failure and then re-raised, so the framework's own error handling still sees it.
+
+### Pydantic AI
+
+`wrap_pydantic_ai_hooks` returns a Hooks-capability-shaped object with async `before_tool_call` / `after_tool_call`:
+
+```python
+from continuum.adapters.thin import wrap_pydantic_ai_hooks
+
+agent = Agent(model, capabilities=[wrap_pydantic_ai_hooks(store, "pa1")])
+```
+
+Register it through `capabilities=` or the hooks constructor argument of your installed version. `before_tool_call` returns the arguments unchanged and `after_tool_call` returns the result unchanged, so the capability observes and settles without altering the call.
+
+### Stable keys across the thin surfaces
+
+All three entry points accept `key_fn`, and the argument-drift problem is the same one the framework adapters have: the default derivation keys on the action type plus an argument hash, run-scoped, so a model that renders the same operation with different argument text produces a different key and the dedup silently stops working. Pass resource identity instead:
+
+```python
+install_crewai_hooks(store, "crew1", key_fn=lambda tool, args: f"invoice:{args['id']}")
+```
+
+The signature differs from `wrap_tool`'s on purpose: here it is `key_fn(tool_name, args_dict) -> str`, because a hook surface hands CONTINUUM a tool name and one argument mapping rather than the wrapped function's `(*args, **kwargs)`. Arguments are normalised before they reach `key_fn`: a dict passes through, an object with `model_dump()` (a pydantic model, as Pydantic AI supplies) is dumped, a bare string becomes `{"input": ...}`, and anything else becomes `{"value": ...}`.
+
+`ContinuumToolGuard` is public for the case none of the three shapes fits. It takes the same `key_fn` plus an `external_id_fn(result)` for recording the upstream's own identifier on completion, and exposes `claim` / `complete` / `fail` directly:
+
+```python
+from continuum.adapters.thin import ContinuumToolGuard
+
+guard = ContinuumToolGuard(store, "run1", external_id_fn=lambda r: r.get("id"))
+token = guard.claim("send_invoice", {"id": "I-9"})
+guard.complete(token, {"id": "in_123"})
+```
+
+Tests: `tests/test_adapters_thin.py`. Unlike the framework adapters' integration tests, these need no SDK: each seam is exercised against a duck-typed stand-in (a fake `crewai.hooks` module, a fake AutoGen tool, a fake Pydantic AI context), because what CONTINUUM depends on is the shape of the seam rather than the package. They run in full on a bare checkout instead of skipping.
+
