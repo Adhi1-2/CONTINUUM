@@ -2717,6 +2717,161 @@ def cmd_merge(args: argparse.Namespace, storage: Storage, out: Any, err: Any) ->
     return ExitCode.OK
 
 
+def _load_amend_json_arg(
+    raw_json: str | None,
+    json_file: str | None,
+    *,
+    label: str,
+) -> dict[str, Any]:
+    if raw_json is not None and json_file is not None:
+        raise ValueError(f"specify at most one of {label} or --payload-file")
+    if json_file is not None:
+        loaded = json.loads(Path(json_file).read_text(encoding="utf-8"))
+    elif raw_json is not None:
+        loaded = json.loads(raw_json)
+    else:
+        return {}
+    if not isinstance(loaded, dict):
+        raise ValueError(f"{label} must decode to a JSON object")
+    return loaded
+
+
+def _run_amend_cli(
+    args: argparse.Namespace,
+    storage: Storage,
+    out: Any,
+    err: Any,
+    *,
+    operation: str,
+) -> int:
+    from continuum.recovery.amend import amend_run, parse_refusal_target
+    from continuum.recovery.gate import EditPreconditionError
+
+    storage.get_run(args.run_id)
+    carry_forward = list(getattr(args, "carry_forward", None) or [])
+    try:
+        refusal = parse_refusal_target(
+            edit_type=getattr(args, "refusal", None),
+            anchor=getattr(args, "anchor", None),
+            refusal_file=getattr(args, "refusal_file", None),
+        )
+        amend_kwargs: dict[str, Any] = {
+            "operation": operation,
+            "reason": getattr(args, "reason", "") or "",
+            "refusal": refusal,
+            "carry_forward": carry_forward,
+            "allow_partial": bool(getattr(args, "allow_partial", False)),
+        }
+        if operation == "remove-event":
+            amend_kwargs["sequence"] = getattr(args, "sequence", None)
+            amend_kwargs["event_id"] = getattr(args, "event_id", None)
+        elif operation == "insert-event":
+            amend_kwargs["event_type"] = args.event_type
+            amend_kwargs["payload"] = _load_amend_json_arg(
+                getattr(args, "payload", None),
+                getattr(args, "payload_file", None),
+                label="--payload",
+            )
+            amend_kwargs["after_sequence"] = getattr(args, "after_sequence", None)
+            amend_kwargs["before_sequence"] = getattr(args, "before_sequence", None)
+            amend_kwargs["after_event_id"] = getattr(args, "after_event_id", None)
+            amend_kwargs["before_event_id"] = getattr(args, "before_event_id", None)
+            amend_kwargs["causer_event_id"] = getattr(args, "causer_event_id", None)
+        else:
+            raw_patch = getattr(args, "patch", None)
+            raw_payload = getattr(args, "payload", None)
+            payload_file = getattr(args, "payload_file", None)
+            if raw_patch is not None and (raw_payload is not None or payload_file is not None):
+                raise ValueError("specify --patch or --payload/--payload-file, not both")
+            if raw_patch is not None:
+                amend_kwargs["payload"] = _load_amend_json_arg(raw_patch, None, label="--patch")
+                amend_kwargs["patch"] = True
+            elif raw_payload is not None or payload_file is not None:
+                amend_kwargs["payload"] = _load_amend_json_arg(
+                    raw_payload, payload_file, label="--payload"
+                )
+                amend_kwargs["patch"] = False
+            else:
+                raise ValueError("modify-payload requires --patch, --payload, or --payload-file")
+            amend_kwargs["sequence"] = getattr(args, "sequence", None)
+            amend_kwargs["event_id"] = getattr(args, "event_id", None)
+
+        result = amend_run(storage, args.run_id, **amend_kwargs)
+    except EditPreconditionError as exc:
+        rationale: dict[str, Any] = dict(exc.rationale)
+        refusal_text = _precondition_refusal_text(rationale, args.run_id)
+        refusal_payload: dict[str, Any] = {
+            "run_id": args.run_id,
+            "edit_type": exc.edit_type,
+            "refused": True,
+            "rationale": rationale,
+            "error": str(exc),
+        }
+        _emit(
+            refusal_payload,
+            refusal_text,
+            as_json=args.json,
+            stream=out,
+            palette=getattr(args, "_palette", None),
+        )
+        return ExitCode.ERROR
+    except (ValueError, json.JSONDecodeError) as exc:
+        print(f"error: {exc}", file=err)
+        return ExitCode.ERROR
+
+    status_line = f"[ok] amendment {result.amendment_event.event_id} sealed at seq {result.amendment_event.sequence}"
+    if result.refusal_resolved is True:
+        status_line += " (refusal preconditions resolved)"
+    elif result.refusal_resolved is False:
+        status_line += " (partial amendment; refusal preconditions remain)"
+    text = (
+        f"Amended {args.run_id} via {result.operation} on target seq {result.target_sequence} "
+        f"({result.target_event_id}); recomputed {result.recomputed_count} event(s) from seq "
+        f"{result.recomputed_from_sequence}.\n{status_line}"
+    )
+    payload = {
+        "run_id": result.run_id,
+        "operation": result.operation,
+        "reason": result.reason,
+        "target_sequence": result.target_sequence,
+        "target_event_id": result.target_event_id,
+        "recomputed_from_sequence": result.recomputed_from_sequence,
+        "recomputed_count": result.recomputed_count,
+        "amendment_event_id": result.amendment_event.event_id,
+        "amendment_sequence": result.amendment_event.sequence,
+        "before": result.before,
+        "after": result.after,
+        "diff": result.diff,
+        **(
+            {"refusal_resolved": result.refusal_resolved}
+            if result.refusal_resolved is not None
+            else {}
+        ),
+        **(
+            {"remaining_rationale": result.remaining_rationale}
+            if result.remaining_rationale is not None
+            else {}
+        ),
+    }
+    _emit(payload, text, as_json=args.json, stream=out, palette=getattr(args, "_palette", None))
+    return ExitCode.OK
+
+
+def cmd_amend_remove(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
+    """Remove a live event and recompute downstream hashes (issue #2167)."""
+    return _run_amend_cli(args, storage, out, err, operation="remove-event")
+
+
+def cmd_amend_insert(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
+    """Insert a corrective event into the live chain and recompute hashes (issue #2167)."""
+    return _run_amend_cli(args, storage, out, err, operation="insert-event")
+
+
+def cmd_amend_modify(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
+    """Modify a live event payload and recompute downstream hashes (issue #2167)."""
+    return _run_amend_cli(args, storage, out, err, operation="modify-payload")
+
+
 def cmd_checkpoint(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
     """Force a checkpoint. Mutates the run."""
     # Check existence before projecting: otherwise a typo'd run name surfaces
@@ -6145,6 +6300,136 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=None,
         help="identifier to carry forward (repeatable: approval_id, key, action_id or sequence).",
+    )
+
+    amend_cmd = add(
+        "amend",
+        cmd_amend_remove,
+        "Surgically amend a run's live event log to resolve gate refusals. Mutates storage.",
+    )
+    amend_sub = amend_cmd.add_subparsers(dest="amend_command", metavar="ACTION", required=True)
+
+    def _amend_common(p: argparse.ArgumentParser, func: Any) -> argparse.ArgumentParser:
+        with_run(p)
+        p.add_argument(
+            "--reason",
+            required=True,
+            help="operator rationale recorded on the AMENDMENT audit event.",
+        )
+        p.add_argument(
+            "--refusal",
+            choices=("fork", "restore", "merge"),
+            default=None,
+            help="refused edit type whose preconditions should be re-validated.",
+        )
+        p.add_argument(
+            "--anchor",
+            type=int,
+            default=None,
+            help="anchor sequence of the targeted refused edit.",
+        )
+        p.add_argument(
+            "--refusal-file",
+            dest="refusal_file",
+            default=None,
+            help="JSON file captured from a refused fork/restore/merge --json run.",
+        )
+        p.add_argument(
+            "--carry-forward",
+            dest="carry_forward",
+            action="append",
+            default=None,
+            help="identifier carried forward when validating the refusal (repeatable).",
+        )
+        p.add_argument(
+            "--allow-partial",
+            dest="allow_partial",
+            action="store_true",
+            help="allow multi-step amendments even while some refusal preconditions remain open.",
+        )
+        p.set_defaults(func=func)
+        return p
+
+    amend_remove = _amend_common(
+        amend_sub.add_parser(
+            "remove-event",
+            help="Remove a live event by sequence or event_id and recompute hashes.",
+            parents=[json_parent],
+        ),
+        cmd_amend_remove,
+    )
+    amend_remove_target = amend_remove.add_mutually_exclusive_group(required=True)
+    amend_remove_target.add_argument(
+        "--sequence", type=int, default=None, help="live event sequence number to remove."
+    )
+    amend_remove_target.add_argument(
+        "--event-id", dest="event_id", default=None, help="live event_id to remove."
+    )
+
+    amend_insert = _amend_common(
+        amend_sub.add_parser(
+            "insert-event",
+            help="Insert a missing event into the live chain and recompute hashes.",
+            parents=[json_parent],
+        ),
+        cmd_amend_insert,
+    )
+    amend_insert.add_argument(
+        "--event-type",
+        dest="event_type",
+        required=True,
+        help="EventType name to insert (e.g. ACTION_RECONCILED, APPROVAL_REVOKED).",
+    )
+    amend_insert.add_argument("--payload", default=None, help="JSON payload object.")
+    amend_insert.add_argument(
+        "--payload-file", dest="payload_file", default=None, help="path to JSON payload file."
+    )
+    amend_insert_pos = amend_insert.add_mutually_exclusive_group()
+    amend_insert_pos.add_argument(
+        "--after-sequence",
+        dest="after_sequence",
+        type=int,
+        default=None,
+        help="insert after sequence N.",
+    )
+    amend_insert_pos.add_argument(
+        "--before-sequence",
+        dest="before_sequence",
+        type=int,
+        default=None,
+        help="insert before sequence N.",
+    )
+    amend_insert_pos.add_argument(
+        "--after-event-id", dest="after_event_id", default=None, help="insert after event_id."
+    )
+    amend_insert_pos.add_argument(
+        "--before-event-id", dest="before_event_id", default=None, help="insert before event_id."
+    )
+    amend_insert.add_argument(
+        "--causer-event-id", dest="causer_event_id", default=None, help="optional causer_event_id."
+    )
+
+    amend_modify = _amend_common(
+        amend_sub.add_parser(
+            "modify-payload",
+            help="Replace or patch a live event's payload and recompute hashes.",
+            parents=[json_parent],
+        ),
+        cmd_amend_modify,
+    )
+    amend_modify_target = amend_modify.add_mutually_exclusive_group(required=True)
+    amend_modify_target.add_argument(
+        "--sequence", type=int, default=None, help="live event sequence number to modify."
+    )
+    amend_modify_target.add_argument(
+        "--event-id", dest="event_id", default=None, help="live event_id to modify."
+    )
+    amend_modify.add_argument("--payload", default=None, help="full replacement JSON payload.")
+    amend_modify.add_argument(
+        "--patch", default=None, help="JSON merge-patch to apply to existing payload."
+    )
+    amend_modify.add_argument(
+        "--payload-file", dest="payload_file", default=None, help="path to JSON payload file."
     )
 
     compact = with_env(

@@ -108,8 +108,10 @@ class EventType(StrEnum):
     # agent cognition (issue #235): compact self-authored plan state
     REASONING_SUMMARY = "REASONING_SUMMARY"
 
-    # log maintenance (issue #239): marks the boundary of an archived prefix
+    # log maintenance (issue #239, #2167): marks the boundary of an archived
+    # prefix or records an operator-authorized log amendment audit trail
     EVENT_LOG_ANCHORED = "EVENT_LOG_ANCHORED"
+    AMENDMENT = "AMENDMENT"
 
     # perception and planning (security extension)
     PERCEPTION_OBSERVED = "PERCEPTION_OBSERVED"

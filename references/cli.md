@@ -27,6 +27,7 @@ continuum budget <run_id>                        # retry-budget usage per action
 continuum tree <run_id> [--limit N]              # show parent run and child runs
 continuum fork <run_id> --reason "..."           # approve divergent child continuation. mutates
 continuum merge <run_id> --reason "..."          # merge child run into parent at anchor. mutates
+continuum amend <remove-event|insert-event|modify-payload> <run_id> --reason "..." # amend live event log, recompute hashes, and append AMENDMENT. mutates
 continuum restore <run_id> --reason "..."        # restore run to anchor checkpoint. mutates
                                                  #   [--to <id|version|seq> | --anchor N | --to-recovery-anchor]
 continuum compact <run_id>                       # archive pre-anchor log prefix. mutates

@@ -125,7 +125,7 @@ source of truth, and events persist to storage.
 - Append-only, hash-chained: each event stores the digest of the prior event.
 - `EventLog.verify()` re-walks the chain and localizes the first corrupted
   event (`events.py:304`).
-- 60 event types (`EventType` StrEnum, `events.py:46`). Complete list:
+- 61 event types (`EventType` StrEnum, `events.py:46`). Complete list:
 
 ```text
 RUN_STARTED, RUN_COMPLETED, RUN_ABORTED, TASK_UPDATED,
@@ -146,7 +146,8 @@ AUTHORITY_RECONCILED, ATTEMPT_LESSON, TRAJECTORY_REPORT, PLAN_UPSERT,
 PRECOMPACT_HOOK, SUBAGENT_SPAWNED, SUBAGENT_COMPLETED, SUBAGENT_FAILED,
 MEMORY_TOMBSTONED, NOTIFICATION_SENT, NOTIFICATION_FAILED,
 CONSTRAINT_PINS_VERIFIED, CONSTRAINT_PIN_DROPPED,
-REVIEW_PARKED, REVIEW_BATCH_APPROVED, FATIGUE_SIGNAL_RECORDED
+REVIEW_PARKED, REVIEW_BATCH_APPROVED, FATIGUE_SIGNAL_RECORDED,
+AMENDMENT
 ```
 
 ---
@@ -297,13 +298,13 @@ gap.
 
 ---
 
-## 15. CLI commands (57) `src/continuum/cli/main.py`
+## 15. CLI commands (59) `src/continuum/cli/main.py`
 
 Every subcommand is registered in `build_parser()` (`cli/main.py:5140`), which
 is the single registry, a verb that is not there is not a command. The full
 set, alphabetically:
 
-`actions`, `agents`, `attest`, `attest-keygen`, `attest-verify`, `benchmark`,
+`actions`, `agents`, `amend`, `attest`, `attest-keygen`, `attest-verify`, `benchmark`,
 `briefing`, `budget`, `checkpoint`, `compact`, `complete`, `conformance`, `confirm`,
 `daemon`, `dashboard`, `diff`, `doctor`, `events`, `evidence-chain`, `export-evidence`,
 `forget`, `fork`, `gate`,

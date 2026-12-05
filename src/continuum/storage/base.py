@@ -307,6 +307,16 @@ class Storage(ABC):
         """
         raise NotImplementedError
 
+    def replace_live_events(self, run_id: str, events: Sequence[Event]) -> None:
+        """Atomically replace a run's live event tail with a re-sealed chain.
+
+        Used by operator log amendments (issue #2167) after recomputing
+        contiguous sequence numbers and hash links from the edit point forward.
+        Engines that do not support chain amendment raise ``NotImplementedError``.
+        """
+        del run_id, events
+        raise NotImplementedError
+
     @contextmanager
     def atomic_claim(self, run_id: str, key: str | None = None) -> Iterator[None]:
         """Wrap claim resolution and recording in an atomic transaction.

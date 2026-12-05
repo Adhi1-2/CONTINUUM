@@ -1,5 +1,12 @@
 """Recovery decisions, repair planning and contracts."""
 
+from continuum.recovery.amend import (
+    AmendOperation,
+    AmendResult,
+    RefusalTarget,
+    amend_run,
+    parse_refusal_target,
+)
 from continuum.recovery.cleanup import cleanup_ephemeral_artifacts
 from continuum.recovery.conformance import (
     ConformanceFailure,
@@ -73,6 +80,11 @@ from continuum.recovery.rules import (
 )
 
 __all__ = [
+    "AmendOperation",
+    "AmendResult",
+    "RefusalTarget",
+    "amend_run",
+    "parse_refusal_target",
     "ReviewItem",
     "ReviewQueue",
     "RecoveryTimeoutError",

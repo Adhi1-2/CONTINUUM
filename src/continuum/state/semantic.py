@@ -847,8 +847,9 @@ _NON_PROJECTING = frozenset(
         EventType.ACTION_COMPENSATED,
         # authority (issue #269): refusal audit, never state
         EventType.GRANT_DENIED,
-        # log maintenance (issue #239): records the compaction boundary itself
+        # log maintenance (issue #239, #2167): compaction boundary and amendment audit trail
         EventType.EVENT_LOG_ANCHORED,
+        EventType.AMENDMENT,
         # liveness (issue #302): silence detection and recovery, never state
         EventType.LIVENESS_SILENCE_DETECTED,
         EventType.LIVENESS_RECOVERED,

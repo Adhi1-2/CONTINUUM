@@ -985,25 +985,7 @@ class PostgresStorage(Storage):
                     "SELECT key, updated_seq, status FROM action_index"
                 ).fetchall()
             }
-            self._connection.execute("DELETE FROM action_index")
-            # psycopg's Connection has no executemany; the cursor does.
-            with self._connection.cursor() as cur:
-                cur.executemany(
-                    "INSERT INTO action_index(key, run_id, action_id, status, "
-                    "updated_seq, action_json, rendered_key) VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                    [
-                        (
-                            key,
-                            entry[1],
-                            entry[2],
-                            entry[3],
-                            seq,
-                            entry[4],
-                            entry[5] if len(entry) > 5 else None,
-                        )
-                        for key, (entry, seq) in canonical.items()
-                    ],
-                )
+            self._write_action_index_rows(canonical)
         corrections = sum(
             1
             for k, val in ((k, (seq, entry[3])) for k, (entry, seq) in canonical.items())
@@ -1011,6 +993,67 @@ class PostgresStorage(Storage):
         )
         corrections += len(set(before) - set(canonical))
         return corrections
+
+    def _write_action_index_rows(
+        self,
+        canonical: dict[str, tuple[tuple[str, str, str, str, str, str | None], int]],
+    ) -> None:
+        self._connection.execute("DELETE FROM action_index")
+        # psycopg's Connection has no executemany; the cursor does.
+        with self._connection.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO action_index(key, run_id, action_id, status, "
+                "updated_seq, action_json, rendered_key) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                [
+                    (
+                        key,
+                        entry[1],
+                        entry[2],
+                        entry[3],
+                        seq,
+                        entry[4],
+                        entry[5] if len(entry) > 5 else None,
+                    )
+                    for key, (entry, seq) in canonical.items()
+                ],
+            )
+
+    def replace_live_events(self, run_id: str, events: Sequence[Event]) -> None:
+        """Atomically replace live events for ``run_id`` with a verified chain."""
+        with self._write():
+            self._require_run(self._connection, run_id)
+            archive_head = self._connection.execute(
+                "SELECT sequence, hash FROM events_archive "
+                "WHERE run_id = %s ORDER BY sequence DESC LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            expected_sequence = (int(archive_head["sequence"]) if archive_head else 0) + 1
+            expected_prev = archive_head["hash"] if archive_head else None
+            for event in events:
+                if event.run_id != run_id:
+                    raise ValueError(
+                        f"amendment event {event.event_id!r} belongs to {event.run_id!r}, expected {run_id!r}"
+                    )
+                if event.sequence != expected_sequence:
+                    raise CorruptedRecord(
+                        f"run {run_id!r}: expected sequence {expected_sequence}, got {event.sequence}"
+                    )
+                if event.prev_hash != expected_prev:
+                    raise CorruptedRecord(f"run {run_id!r} seq {event.sequence}: broken hash chain")
+                if event.hash != event.digest():
+                    raise CorruptedRecord(
+                        f"run {run_id!r} seq {event.sequence}: hash does not match content"
+                    )
+                expected_sequence += 1
+                expected_prev = event.hash
+
+            self._connection.execute("DELETE FROM events WHERE run_id = %s", (run_id,))
+            for event in events:
+                self._insert_event(
+                    event,
+                    raw_payload=rehydrate_for_index(event.payload, storage_dir=self.storage_dir),
+                )
+            self._write_action_index_rows(self._canonical_index_rows(in_transaction=True))
 
     def action_index_drift(self) -> int:
         """Count index rows that disagree with the log. Read-only.
@@ -1035,6 +1078,8 @@ class PostgresStorage(Storage):
 
     def _canonical_index_rows(
         self,
+        *,
+        in_transaction: bool = False,
     ) -> dict[str, tuple[tuple[str, str, str, str, str, str | None], int]]:
         """Fold every run's action events; global last-write-per-key wins.
 
@@ -1059,14 +1104,18 @@ class PostgresStorage(Storage):
         is assigned at append time and copied into the archive verbatim, so
         it is global write order in every state of the store.
         """
-        with self._read():
-            rows = self._connection.execute(
-                "SELECT timestamp, run_id, sequence, type, payload FROM ("
-                "SELECT timestamp, run_id, sequence, type, payload FROM events_archive "
-                "UNION ALL "
-                "SELECT timestamp, run_id, sequence, type, payload FROM events) "
-                "ORDER BY timestamp, run_id, sequence"
-            ).fetchall()
+        query = (
+            "SELECT timestamp, run_id, sequence, type, payload FROM ("
+            "SELECT timestamp, run_id, sequence, type, payload FROM events_archive "
+            "UNION ALL "
+            "SELECT timestamp, run_id, sequence, type, payload FROM events) "
+            "ORDER BY timestamp, run_id, sequence"
+        )
+        if in_transaction:
+            rows = self._connection.execute(query).fetchall()
+        else:
+            with self._read():
+                rows = self._connection.execute(query).fetchall()
         canonical: dict[str, tuple[tuple[str, str, str, str, str, str | None], int]] = {}
         for row in rows:
             raw = row["payload"]
