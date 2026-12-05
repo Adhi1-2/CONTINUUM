@@ -136,6 +136,9 @@ class RecoveryDecision:
     #: events plus current failure signals, or None when there is no history.
     #: Informational only; presence never changes mode or safety.
     informed_retry: dict[str, Any] | None = None
+    #: Structured budget status across run, dependency, action-type, and
+    #: authorization-bound budgets when a ledger or budget registry is active.
+    budget_status: dict[str, Any] | None = None
 
     @property
     def state(self) -> SemanticState:
@@ -557,34 +560,36 @@ class RecoveryEngine:
         active_budgets = (
             dependency_budgets if dependency_budgets is not None else self.dependency_budgets
         )
-        if active_budgets is None and active_ledger is not None:
+        if active_budgets is None:
             try:
                 from pathlib import Path
 
                 from continuum.budgets import DEFAULT_BUDGETS_PATH, load_budgets
 
-                active_budgets = load_budgets(Path(DEFAULT_BUDGETS_PATH))
+                budgets_file = Path(DEFAULT_BUDGETS_PATH)
+                if active_ledger is not None or budgets_file.exists():
+                    loaded_budgets = load_budgets(budgets_file)
+                    active_budgets = loaded_budgets if (loaded_budgets or active_ledger is not None) else None
             except Exception:
                 active_budgets = None
 
         exhausted_dependencies: set[str] = set()
         run_budget_exhausted = False
+        candidate_deps: set[str] = set()
+        if scope is not None:
+            candidate_deps.update(scope)
+        else:
+            for entry in validation.report.statuses:
+                if entry.component == Component.EXTERNAL_DEPENDENCY and entry.component_id:
+                    candidate_deps.add(entry.component_id)
+            for a in uncertain:
+                if a.dep_scope:
+                    candidate_deps.add(a.dep_scope)
         if active_ledger is not None:
             try:
                 run_budget_exhausted = active_ledger.requires_human(
                     run_id, scope=scope, dependency_budgets=active_budgets
                 )
-                candidate_deps: set[str] = set()
-                if scope is not None:
-                    candidate_deps.update(scope)
-                else:
-                    for entry in validation.report.statuses:
-                        if entry.component == Component.EXTERNAL_DEPENDENCY and entry.component_id:
-                            candidate_deps.add(entry.component_id)
-                    for a in uncertain:
-                        if a.dep_scope:
-                            candidate_deps.add(a.dep_scope)
-
                 for dep in candidate_deps:
                     if active_ledger.requires_human(
                         run_id, dependency=dep, dependency_budgets=active_budgets
@@ -824,6 +829,21 @@ class RecoveryEngine:
                 "consumed authority ledger unreadable: cannot clear the resume block",
             )
 
+        budget_status, budget_notes, budget_rationale = self._collect_budget_status(
+            run_id=run_id,
+            events=archive_aware_events,
+            active_ledger=active_ledger,
+            active_budgets=active_budgets,
+            candidate_deps=candidate_deps,
+            scope=scope,
+            plan=plan,
+            run_budget_exhausted=run_budget_exhausted,
+            exhausted_dependencies=exhausted_dependencies,
+        )
+        for extra_reason in budget_rationale:
+            if extra_reason not in rationale:
+                rationale = (*rationale, extra_reason)
+
         reason = "; ".join(rationale) if rationale else validation.report.reason
 
         # Post-checkpoint file observations were collected once, above the plan,
@@ -849,7 +869,8 @@ class RecoveryEngine:
             plan=plan,
             reason=reason,
             scope=scope,
-            budget=self._budget_for(run_id, scope, plan),
+            budget=self._budget_for(run_id, scope, plan, ledger=active_ledger, dependency_budgets=active_budgets),
+            budget_notes=budget_notes,
             post_checkpoint_observations=observations.rows,
             liveness=liveness_section,
             triggering_risks=triggering_risks,
@@ -889,6 +910,7 @@ class RecoveryEngine:
             impacted_files=impacted_files,
             tail_evidence=tail_evidence,
             informed_retry=informed_retry,
+            budget_status=budget_status,
         )
 
         # Process-wide counters (#1032). Imported lazily: observability imports
@@ -926,7 +948,13 @@ class RecoveryEngine:
             return []
 
     def _budget_for(
-        self, run_id: str, scope: Iterable[str] | None, plan: RepairPlan
+        self,
+        run_id: str,
+        scope: Iterable[str] | None,
+        plan: RepairPlan,
+        *,
+        ledger: RecoveryLedger | None = None,
+        dependency_budgets: Mapping[str, Any] | None = None,
     ) -> BudgetStatus | None:
         """The attempt budget this decision charges, or ``None`` when unknown.
 
@@ -938,20 +966,191 @@ class RecoveryEngine:
         in the decision, so a ledger that cannot be read costs a line of
         evidence and nothing else.
         """
-        if self._ledger is None:
+        active_ledger = ledger if ledger is not None else self._ledger
+        if active_ledger is None:
             return None
+        budgets = dependency_budgets if dependency_budgets is not None else self.dependency_budgets
         try:
             # The budgets the engine was built with name the ceilings the
             # contract asserts: without them the ledger reports its default of
             # three attempts and the sealed evidence line claims room remains
             # for a dependency budget that is already spent (#1846).
-            return self._ledger.budget(
+            return active_ledger.budget(
                 run_id,
                 scope=resolve_scope(scope, *plan.scopes),
-                dependency_budgets=self.dependency_budgets,
+                dependency_budgets=budgets,
             )
         except Exception:
             return None
+
+    def _collect_budget_status(
+        self,
+        *,
+        run_id: str,
+        events: Sequence[Event],
+        active_ledger: RecoveryLedger | None,
+        active_budgets: Mapping[str, Any] | None,
+        candidate_deps: set[str],
+        scope: Iterable[str] | None,
+        plan: RepairPlan,
+        run_budget_exhausted: bool,
+        exhausted_dependencies: Collection[str],
+    ) -> tuple[dict[str, Any] | None, tuple[str, ...], tuple[str, ...]]:
+        """Collect structured budget status across run, dependency, action-type, and auth budgets."""
+        if active_ledger is None and not active_budgets:
+            return None, (), ()
+
+        action_type_rows: list[dict[str, Any]] = []
+        auth_rows: list[dict[str, Any]] = []
+        dep_rows: list[dict[str, Any]] = []
+        exhausted_budgets: list[dict[str, Any]] = []
+        notes: list[str] = []
+        extra_rationale: list[str] = []
+
+        if active_budgets:
+            try:
+                from continuum.budgets import (
+                    AUTHORIZATION_BOUND_KEY,
+                    DEPENDENCY_BUDGETS_KEY,
+                    attempts_for_type,
+                    evaluate_budget,
+                    get_remaining,
+                    would_refuse,
+                )
+
+                seen_types: set[str] = set((active_budgets.get("action_types") or {}).keys())
+                for ev in events:
+                    if ev.type is EventType.ACTION_RECORDED and isinstance(ev.payload, Mapping):
+                        act = ev.payload.get("action")
+                        if isinstance(act, Mapping) and isinstance(act.get("action_type"), str):
+                            seen_types.add(act["action_type"])
+
+                for action_type in sorted(seen_types):
+                    used = attempts_for_type(events, action_type)
+                    allowed, _, maximum = evaluate_budget(active_budgets, action_type, used)
+                    remaining = max(0, maximum - used)
+                    row = {
+                        "budget_type": "action_type",
+                        "target": action_type,
+                        "attempts": used,
+                        "limit": maximum,
+                        "remaining": remaining,
+                        "exhausted": not allowed,
+                    }
+                    action_type_rows.append(row)
+                    if row["exhausted"]:
+                        exhausted_budgets.append(row)
+                        msg = (
+                            f"budget exhausted (action_type): {action_type} "
+                            f"({used} of {maximum} used, remaining={remaining})"
+                        )
+                        notes.append(msg)
+                        extra_rationale.append(msg)
+
+                auth_section = active_budgets.get(AUTHORIZATION_BOUND_KEY)
+                if isinstance(auth_section, Mapping):
+                    for atype, by_auth in sorted(auth_section.items()):
+                        if not isinstance(by_auth, Mapping):
+                            continue
+                        for auth_id, entry in sorted(by_auth.items()):
+                            if not isinstance(entry, Mapping):
+                                continue
+                            used = int(entry.get("counter", 0))
+                            maximum = int(entry.get("max_attempts", 0))
+                            refused, _ = would_refuse(active_budgets, atype, auth_id)
+                            rem = get_remaining(active_budgets, atype, auth_id)
+                            remaining = rem if rem is not None else max(0, maximum - used)
+                            exhausted = bool(refused or remaining == 0)
+                            row = {
+                                "budget_type": "authorization",
+                                "target": f"{atype}/{auth_id}",
+                                "action_type": atype,
+                                "authorization_id": auth_id,
+                                "attempts": used,
+                                "limit": maximum,
+                                "remaining": remaining,
+                                "exhausted": exhausted,
+                            }
+                            auth_rows.append(row)
+                            if exhausted:
+                                exhausted_budgets.append(row)
+                                msg = (
+                                    f"budget exhausted (authorization): {atype}/{auth_id} "
+                                    f"({used} of {maximum} used, remaining={remaining})"
+                                )
+                                notes.append(msg)
+                                extra_rationale.append(msg)
+
+                dep_cfg = active_budgets.get(DEPENDENCY_BUDGETS_KEY)
+                if isinstance(dep_cfg, Mapping):
+                    for dep_key in dep_cfg:
+                        norm = resolve_scope(dep_key)
+                        if norm is not None:
+                            candidate_deps.add(norm)
+            except Exception:
+                pass
+
+        run_row: dict[str, Any] | None = None
+        if active_ledger is not None:
+            run_budget = self._budget_for(
+                run_id,
+                scope,
+                plan,
+                ledger=active_ledger,
+                dependency_budgets=active_budgets,
+            )
+            if run_budget is not None:
+                run_exhausted = bool(run_budget.exhausted or run_budget_exhausted)
+                run_row = {
+                    "budget_type": "run",
+                    "target": run_budget.scope if run_budget.scope is not None else "global",
+                    "attempts": run_budget.attempts,
+                    "limit": run_budget.max_attempts,
+                    "remaining": run_budget.remaining,
+                    "escalated": run_budget.escalated,
+                    "exhausted": run_exhausted,
+                }
+                if run_exhausted:
+                    exhausted_budgets.append(run_row)
+
+            for dep in sorted(candidate_deps | set(exhausted_dependencies)):
+                try:
+                    dep_budget = active_ledger.budget(
+                        run_id, dependency=dep, dependency_budgets=active_budgets
+                    )
+                    dep_exhausted = bool(dep_budget.exhausted or dep in exhausted_dependencies)
+                    row = {
+                        "budget_type": "dependency",
+                        "target": dep,
+                        "attempts": dep_budget.attempts,
+                        "limit": dep_budget.max_attempts,
+                        "remaining": dep_budget.remaining,
+                        "escalated": dep_budget.escalated,
+                        "exhausted": dep_exhausted,
+                    }
+                    dep_rows.append(row)
+                    if dep_exhausted:
+                        exhausted_budgets.append(row)
+                        notes.append(
+                            f"budget exhausted (dependency): {dep} "
+                            f"({dep_budget.attempts} of {dep_budget.max_attempts} used, "
+                            f"remaining={dep_budget.remaining})"
+                        )
+                except Exception:
+                    continue
+
+        if run_row is None and not action_type_rows and not auth_rows and not dep_rows:
+            return None, (), ()
+
+        status_payload: dict[str, Any] = {
+            "exhausted": bool(exhausted_budgets),
+            "run_budget": run_row,
+            "action_types": action_type_rows,
+            "authorization_bound": auth_rows,
+            "dependencies": dep_rows,
+            "exhausted_budgets": exhausted_budgets,
+        }
+        return status_payload, tuple(notes), tuple(extra_rationale)
 
     # -- the decision rule ------------------------------------------------ #
 

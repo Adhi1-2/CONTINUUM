@@ -1110,6 +1110,13 @@ def cmd_validate(args: argparse.Namespace, storage: Storage, out: Any, err: Any)
         text += "\n\n" + pins_text
     liveness = _liveness_advisory(storage, args.run_id)
     text += "\n\n" + _liveness_text(liveness)
+    if decision.budget_status and decision.budget_status.get("exhausted"):
+        text += "\n\nExhausted budgets:"
+        for item in decision.budget_status.get("exhausted_budgets", []):
+            text += (
+                f"\n  [!!] {item['budget_type']} {item['target']}: "
+                f"{item['attempts']}/{item['limit']} used (remaining={item['remaining']})"
+            )
     payload = {
         "run_id": decision.run_id,
         "mode": decision.mode.value,
@@ -1120,6 +1127,7 @@ def cmd_validate(args: argparse.Namespace, storage: Storage, out: Any, err: Any)
         "human_steps": steps,
         "constraint_pins": constraint_pins,
         "liveness": liveness,
+        "budget_status": decision.budget_status,
     }
     # Advisory health is intentionally not part of the payload above; use
     # dedicated health command or resume advisory key for the score.
@@ -1528,6 +1536,38 @@ def _workload_provider_name(args: argparse.Namespace) -> str | None:
     return provider_name
 
 
+def _engine_for_run(
+    run_id: str,
+    storage: Storage,
+    *,
+    strict_unknown: bool,
+) -> RecoveryEngine:
+    """Construct a RecoveryEngine wired with any on-disk ledger and budget config."""
+    ledger, _, _ = _discover_recovery_ledger(run_id, storage)
+    budgets_data: dict[str, Any] | None = None
+    try:
+        from continuum.budgets import DEFAULT_BUDGETS_PATH, load_budgets
+        from continuum.gate import load_gate_budget_config
+
+        gate_budget_cfg = load_gate_budget_config(Path(DEFAULT_GATE_CONFIG_PATH))
+        candidate_budgets_path = (
+            gate_budget_cfg.budgets_path
+            if gate_budget_cfg.budgets_path is not None
+            else Path(DEFAULT_BUDGETS_PATH)
+        )
+        if candidate_budgets_path.exists():
+            budgets_data = load_budgets(candidate_budgets_path)
+    except Exception:
+        budgets_data = None
+
+    return RecoveryEngine(
+        storage,
+        strict_unknown=strict_unknown,
+        ledger=ledger,
+        dependency_budgets=budgets_data,
+    )
+
+
 def cmd_resume(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
     """Report how a run may resume.
 
@@ -1650,7 +1690,11 @@ def cmd_resume(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
             _emit(payload, msg, as_json=args.json, stream=out)
             return ExitCode.UNSAFE
 
-    engine = RecoveryEngine(storage, strict_unknown=not args.tolerate_unknown)
+    engine = _engine_for_run(
+        run_id,
+        storage,
+        strict_unknown=not args.tolerate_unknown,
+    )
     decision = engine.assess(
         run_id,
         current_environment=_environment(args, run_id),
@@ -1744,6 +1788,13 @@ def cmd_resume(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
         text += "\n\n" + pins_text
     liveness = _liveness_advisory(storage, run_id)
     text += "\n\n" + _liveness_text(liveness)
+    if decision.budget_status and decision.budget_status.get("exhausted"):
+        text += "\n\nExhausted budgets:"
+        for item in decision.budget_status.get("exhausted_budgets", []):
+            text += (
+                f"\n  [!!] {item['budget_type']} {item['target']}: "
+                f"{item['attempts']}/{item['limit']} used (remaining={item['remaining']})"
+            )
     payload = {
         "run_id": decision.run_id,
         "goal": storage.get_run(run_id).goal,
@@ -1768,6 +1819,7 @@ def cmd_resume(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
         "advisory": advisory,
         "constraint_pins": constraint_pins,
         "liveness": liveness,
+        "budget_status": decision.budget_status,
     }
     _emit(
         payload,
@@ -1887,7 +1939,11 @@ def cmd_confirm(args: argparse.Namespace, storage: Storage, out: Any, err: Any) 
         source=Origin.HUMAN,
     )
 
-    engine = RecoveryEngine(storage, strict_unknown=not args.tolerate_unknown)
+    engine = _engine_for_run(
+        args.run_id,
+        storage,
+        strict_unknown=not args.tolerate_unknown,
+    )
     decision = engine.assess(
         args.run_id,
         current_environment=_environment(args, args.run_id),
@@ -2050,6 +2106,54 @@ def cmd_review(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
     return ExitCode.OK
 
 
+def _discover_recovery_ledger(
+    run_id: str,
+    storage: Storage,
+    *,
+    config_path: Path | None = None,
+    ledger_dir: str | None = None,
+) -> tuple[Any | None, list[Any], str | None]:
+    """Locate a RecoveryLedger for ``run_id`` from explicit or standard paths."""
+    from continuum.recovery.ledger import FileLedgerBackend, RecoveryLedger
+
+    explicit_dir = ledger_dir or os.environ.get("CONTINUUM_LEDGER_DIR")
+    if explicit_dir:
+        try:
+            ledger = RecoveryLedger(FileLedgerBackend(str(explicit_dir)))
+            return ledger, ledger.entries(run_id), None
+        except Exception as exc:
+            return None, [], f"warning: recovery ledger unreadable: {exc}"
+
+    candidates: list[Path] = []
+    if config_path is not None:
+        cfg_parent = config_path.resolve().parent
+        candidates.extend([cfg_parent / "ledger", cfg_parent])
+    candidates.extend([Path(".continuum/ledger"), Path(".continuum")])
+    if hasattr(storage, "storage_dir"):
+        candidates.extend([storage.storage_dir / "ledger", storage.storage_dir])
+
+    seen: set[Path] = set()
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except Exception:
+            resolved = cand
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if not cand.is_dir():
+            continue
+        backend = FileLedgerBackend(str(cand))
+        try:
+            entries = backend.load(run_id)
+            if entries:
+                ledger = RecoveryLedger(backend)
+                return ledger, ledger.entries(run_id), None
+        except Exception as exc:
+            return None, [], f"warning: recovery ledger unreadable: {exc}"
+    return None, [], None
+
+
 def cmd_budget(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
     """Report retry-budget usage per action type (issue #240), per
     authorization (issue #413), and per dependency (issue #1460). Read-only."""
@@ -2064,9 +2168,7 @@ def cmd_budget(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
     )
     from continuum.recovery.ledger import (
         HUMAN_REQUIRED,
-        FileLedgerBackend,
         LedgerEntryKind,
-        RecoveryLedger,
         resolve_scope,
     )
 
@@ -2132,48 +2234,15 @@ def cmd_budget(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
 
     # Per-dependency recovery budgets (issue #1428, #1460): read from recovery ledger
     # and dependency_budgets section in budgets.json.
-    ledger_instance: RecoveryLedger | None = None
-    ledger_entries: list[Any] = []
-    ledger_dir = getattr(args, "ledger_dir", None)
-    if not ledger_dir:
-        ledger_dir = os.environ.get("CONTINUUM_LEDGER_DIR")
-    if ledger_dir:
-        try:
-            ledger_instance = RecoveryLedger(FileLedgerBackend(str(ledger_dir)))
-            ledger_entries = ledger_instance.entries(args.run_id)
-        except Exception as exc:
-            ledger_entries = []
-            print(f"warning: recovery ledger unreadable: {exc}", file=err)
-    else:
-        candidates: list[Path] = []
-        if getattr(args, "config", None):
-            cfg_parent = Path(args.config).resolve().parent
-            candidates.extend([cfg_parent / "ledger", cfg_parent])
-        candidates.extend([Path(".continuum/ledger"), Path(".continuum")])
-        if hasattr(storage, "storage_dir"):
-            candidates.extend([storage.storage_dir / "ledger", storage.storage_dir])
-        seen: set[Path] = set()
-        for cand in candidates:
-            try:
-                resolved = cand.resolve()
-            except Exception:
-                resolved = cand
-            if resolved in seen:
-                continue
-            seen.add(resolved)
-            if not cand.is_dir():
-                continue
-            backend = FileLedgerBackend(str(cand))
-            try:
-                entries = backend.load(args.run_id)
-                if entries:
-                    ledger_instance = RecoveryLedger(backend)
-                    ledger_entries = ledger_instance.entries(args.run_id)
-                    break
-            except Exception as exc:
-                ledger_entries = []
-                print(f"warning: recovery ledger unreadable: {exc}", file=err)
-                break
+    cfg_path = Path(args.config) if getattr(args, "config", None) else None
+    _, ledger_entries, ledger_warn = _discover_recovery_ledger(
+        args.run_id,
+        storage,
+        config_path=cfg_path,
+        ledger_dir=getattr(args, "ledger_dir", None),
+    )
+    if ledger_warn:
+        print(ledger_warn, file=err)
 
     dep_candidates: set[str] = set()
     dep_section = raw.get(DEPENDENCY_BUDGETS_KEY)
@@ -4572,6 +4641,8 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
     caller must not proceed.
     """
     from continuum.actions.ledger import fold_action_events
+    from continuum.budgets import DEFAULT_BUDGETS_PATH, BudgetConfigError, load_budgets
+    from continuum.gate import load_gate_budget_config
 
     if args.payload_file:
         raw_text = Path(args.payload_file).read_text(encoding="utf-8")
@@ -4594,9 +4665,25 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
     config_path = Path(args.config) if args.config else Path(DEFAULT_GATE_CONFIG_PATH)
     try:
         config = load_gate_config(config_path)
+        budget_settings = load_gate_budget_config(config_path)
     except GateConfigError as exc:
         print(f"gate: {exc}; denying until it is fixed", file=err)
         return 2
+
+    check_mode = bool(getattr(args, "check", False))
+    budgets_path = budget_settings.budgets_path
+    if check_mode and budgets_path is None:
+        default_budgets = Path(DEFAULT_BUDGETS_PATH)
+        if default_budgets.exists():
+            budgets_path = default_budgets
+
+    raw_budgets: dict[str, Any] | None = None
+    if budgets_path is not None:
+        try:
+            raw_budgets = load_budgets(budgets_path)
+        except BudgetConfigError as exc:
+            print(f"gate: budget registry invalid: {exc}; denying until it is fixed", file=err)
+            return 2
 
     if not isinstance(raw, dict):
         _emit(
@@ -4623,6 +4710,17 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
     history = storage.read_all_events(run_id) if run_id is not None else []
     actions_by_key = fold_action_events(history)
     consumed = collect_consumed_authorities(history)
+    ledger_instance: Any | None = None
+    if run_id is not None and (raw_budgets is not None or check_mode):
+        ledger_instance, _, ledger_warn = _discover_recovery_ledger(
+            run_id,
+            storage,
+            config_path=config_path,
+            ledger_dir=getattr(args, "ledger_dir", None),
+        )
+        if ledger_warn:
+            print(ledger_warn, file=err)
+
     decision = gate_decide(
         config,
         tool_name,
@@ -4630,10 +4728,71 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
         run_id=run_id or "",
         actions_by_key=actions_by_key,
         consumed_authorities=consumed,
+        events=history,
+        budgets=raw_budgets,
+        budget_mode=budget_settings.budget_mode,
+        recovery_ledger=ledger_instance,
     )
-    if decision.allow:
+
+    if check_mode:
+        spec = config.get(tool_name) if config else None
+        action_type = (spec.get("action_type") or tool_name) if spec else tool_name
+        b_status = decision.budget_status or {
+            "budget_mode": budget_settings.budget_mode,
+            "exhausted": False,
+            "reason": "",
+            "checks": [],
+            "exhausted_budgets": [],
+        }
+        exhausted = bool(b_status.get("exhausted"))
+        budget_allowed = (not exhausted) or budget_settings.budget_mode == "advisory_only"
+        lines = [
+            f"gate check: {tool_name} (action_type={action_type}, mode={b_status.get('budget_mode')})"
+        ]
+        if b_status.get("checks"):
+            for row in b_status["checks"]:
+                mark = "[!!] BUDGET_EXHAUSTED" if row["exhausted"] else "[ok]"
+                lines.append(
+                    f"  {mark} {row['budget_type']} {row['target']}: "
+                    f"{row['attempts']}/{row['limit']} used, {row['remaining']} remaining"
+                )
+        else:
+            lines.append("  [ok] no budgets configured for this action")
+        lines.append(f"  gate_verdict: {'allow' if decision.allow else 'deny'} ({decision.reason})")
+        check_payload = {
+            "tool": tool_name,
+            "action_type": action_type,
+            "allow": budget_allowed,
+            "gate_allow": decision.allow,
+            "reason": b_status.get("reason") or decision.reason,
+            "gate_reason": decision.reason,
+            "budget_status": b_status,
+        }
+        if not budget_allowed:
+            print(f"[!!] deny: {check_payload['reason']}", file=err)
+        elif exhausted:
+            print(f"warning: {b_status.get('reason')}", file=err)
         _emit(
-            {"allow": True, "reason": decision.reason, "tool": tool_name},
+            check_payload,
+            "\n".join(lines),
+            as_json=args.json,
+            stream=out,
+            palette=getattr(args, "_palette", None),
+        )
+        return ExitCode.OK if budget_allowed else 2
+
+    if decision.allow:
+        if decision.budget_status and decision.budget_status.get("exhausted"):
+            print(f"warning: {decision.budget_status.get('reason')}", file=err)
+        allow_payload: dict[str, Any] = {
+            "allow": True,
+            "reason": decision.reason,
+            "tool": tool_name,
+        }
+        if decision.budget_status is not None:
+            allow_payload["budget_status"] = decision.budget_status
+        _emit(
+            allow_payload,
             f"[ok] allow: {decision.reason}",
             as_json=args.json,
             stream=out,
@@ -4643,8 +4802,15 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
     # A hook transport feeds stderr back to the model on a blocking exit, so
     # the actionable reason must live there; stdout keeps the machine view.
     print(f"[!!] deny: {decision.reason}", file=err)
+    deny_payload: dict[str, Any] = {
+        "allow": False,
+        "reason": decision.reason,
+        "tool": tool_name,
+    }
+    if decision.budget_status is not None:
+        deny_payload["budget_status"] = decision.budget_status
     _emit(
-        {"allow": False, "reason": decision.reason, "tool": tool_name},
+        deny_payload,
         "",
         as_json=args.json,
         stream=out,
@@ -6508,6 +6674,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--config",
         default=None,
         help=f"gate registry path (default: {DEFAULT_GATE_CONFIG_PATH}).",
+    )
+    gate.add_argument(
+        "--check",
+        action="store_true",
+        help="show budget status for a proposed action.",
+    )
+    gate.add_argument(
+        "--ledger-dir",
+        default=None,
+        help="directory holding the recovery ledger for dependency budgets.",
     )
 
     hooks = add("hooks", cmd_hooks_install, "Manage host-side observation hooks.")
