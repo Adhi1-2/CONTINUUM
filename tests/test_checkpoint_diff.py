@@ -325,3 +325,30 @@ def test_a_tampered_chain_fails_the_view_report(
     report = view.verify_events("run_1")
     assert report.ok is False
     assert report.violations
+
+
+def _make_preview_view(target_seq: int):
+    from types import SimpleNamespace
+
+    from continuum.checkpoint.diff import _RewindPreviewStorageView
+
+    target_cp = SimpleNamespace(state=SimpleNamespace(source_sequence=target_seq))
+    return _RewindPreviewStorageView(SimpleNamespace(), "run_42", target_cp)  # type: ignore[arg-type]
+
+
+def test_rewind_preview_bound_upto_none_clamps_to_target() -> None:
+    """upto=None clamps to the target checkpoint source_sequence (#2481)."""
+    view = _make_preview_view(10)
+    assert view._bound_upto(None) == 10
+
+
+def test_rewind_preview_bound_upto_above_clamps_to_target() -> None:
+    """upto above target clamps down to the target checkpoint source_sequence (#2481)."""
+    view = _make_preview_view(10)
+    assert view._bound_upto(25) == 10
+
+
+def test_rewind_preview_bound_upto_below_honored() -> None:
+    """upto below target is honoured as passed (#2481)."""
+    view = _make_preview_view(10)
+    assert view._bound_upto(4) == 4
