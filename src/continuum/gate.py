@@ -42,9 +42,11 @@ if TYPE_CHECKING:
     from continuum.adapters.verification import ConsensusResult, SecondModelConfig
 
 __all__ = [
+    "BUDGET_MODES",
     "DEFAULT_ALLOWED_METHODS",
     "DEFAULT_GATE_CONFIG_PATH",
     "Decision",
+    "GateBudgetSettings",
     "GateConfigError",
     "MEMORY_KEY_PREFIX",
     "MEMORY_KEY_PREFIXES",
@@ -53,6 +55,8 @@ __all__ = [
     "is_memory_key",
     "split_memory_key",
     "load_gate_config",
+    "load_gate_budget_config",
+    "check_action_budgets",
     "load_gate_authorizations",
     "authorize_method",
     "load_second_model_config",
@@ -66,6 +70,9 @@ __all__ = [
     "find_consumed_authority",
     "consumed_authority_reason",
 ]
+
+#: Allowed enforcement modes for gate budget checks.
+BUDGET_MODES = ("fail_closed", "advisory_only")
 
 #: Safe read-only HTTP method default for per-method authorization.
 DEFAULT_ALLOWED_METHODS = ("GET",)
@@ -221,6 +228,14 @@ def consumed_authority_reason(authority_id: str, ev: Any) -> str:
 
 
 @dataclass(frozen=True)
+class GateBudgetSettings:
+    """Budget configuration referenced from a gate config file."""
+
+    budgets_path: Path | None = None
+    budget_mode: str = "fail_closed"
+
+
+@dataclass(frozen=True)
 class Decision:
     """The outcome of one gate evaluation."""
 
@@ -232,6 +247,8 @@ class Decision:
     fork_candidates: tuple[Any, ...] = ()
     #: Optional second-model consensus verdict when enabled in gate config (#2168).
     consensus: ConsensusResult | None = None
+    #: Structured budget evaluation outcome when budget enforcement is active.
+    budget_status: dict[str, Any] | None = None
 
 
 def is_memory_template(template: str) -> bool:
@@ -293,6 +310,7 @@ def _validate_allowed_methods(location: Path, owner: str, raw_methods: Any) -> t
 
 
 def _read_raw_gate_config(path: Path) -> tuple[dict[str, Any], Path] | None:
+    """Validate and return the raw gate registry mapping plus its resolved path."""
     if not path.exists():
         return None
     location = path.resolve()
@@ -302,6 +320,16 @@ def _read_raw_gate_config(path: Path) -> tuple[dict[str, Any], Path] | None:
         raise GateConfigError(f"{location} is not valid JSON ({exc})") from exc
     if not isinstance(raw, dict) or not isinstance(raw.get("tools", {}), dict):
         raise GateConfigError(f"{location}: expected {{'tools': {{...}}}}")
+    raw_budgets = raw.get("budgets")
+    if raw_budgets is not None and (not isinstance(raw_budgets, str) or not raw_budgets.strip()):
+        raise GateConfigError(f"{location}: 'budgets' must be a non-empty string path")
+
+    budget_mode = raw.get("budget_mode")
+    if budget_mode is not None and (
+        not isinstance(budget_mode, str) or budget_mode not in BUDGET_MODES
+    ):
+        raise GateConfigError(f"{location}: 'budget_mode' must be one of {', '.join(BUDGET_MODES)}")
+
     raw_second_model = raw.get("second_model")
     if raw_second_model is not None:
         from continuum.adapters.verification import parse_second_model_config
@@ -316,6 +344,10 @@ def _read_raw_gate_config(path: Path) -> tuple[dict[str, Any], Path] | None:
             raise GateConfigError(f"{location}: tool {tool!r} needs a string 'key_template'")
         if spec.get("action_type") is not None and not isinstance(spec.get("action_type"), str):
             raise GateConfigError(f"{location}: tool {tool!r} 'action_type' must be a string")
+        for dep_field in ("dependency", "dep_scope"):
+            dep_val = spec.get(dep_field)
+            if dep_val is not None and not isinstance(dep_val, str):
+                raise GateConfigError(f"{location}: tool {tool!r} {dep_field!r} must be a string")
         if spec.get("allowed_methods") is not None:
             _validate_allowed_methods(location, f"tool {tool!r}", spec["allowed_methods"])
         raw_tool_second_model = spec.get("second_model")
@@ -390,6 +422,28 @@ def load_gate_config(path: Path) -> dict[str, dict[str, Any]] | None:
         return None
     raw, _ = loaded
     return dict(raw.get("tools") or {})
+
+
+def load_gate_budget_config(path: Path) -> GateBudgetSettings:
+    """Read optional ``budgets`` path and ``budget_mode`` from a gate config file."""
+    loaded = _read_raw_gate_config(path)
+    if loaded is None:
+        return GateBudgetSettings()
+    raw, location = loaded
+    raw_budgets = raw.get("budgets")
+    budgets_path: Path | None = None
+    if isinstance(raw_budgets, str):
+        candidate = Path(raw_budgets)
+        if candidate.is_absolute():
+            budgets_path = candidate
+        else:
+            beside_config = location.parent / candidate
+            if beside_config.exists() or not candidate.exists():
+                budgets_path = beside_config
+            else:
+                budgets_path = candidate.resolve()
+    budget_mode = str(raw.get("budget_mode") or "fail_closed")
+    return GateBudgetSettings(budgets_path=budgets_path, budget_mode=budget_mode)
 
 
 def load_gate_authorizations(path: Path) -> dict[str, dict[str, Any]]:
@@ -573,6 +627,236 @@ def derive_memory_key(
     return rendered
 
 
+def _resolve_gate_dependencies(
+    *,
+    action_type: str,
+    tool_input: Mapping[str, Any],
+    spec: Mapping[str, Any],
+    existing_action: Any | None,
+    dependency: str | None,
+) -> list[str]:
+    """Collect candidate dependency identifiers for a gated call."""
+    from continuum.recovery.ledger import derive_recovery_dependencies, resolve_scope
+
+    explicit: list[str] = []
+    for raw_dep in (
+        dependency,
+        spec.get("dependency"),
+        spec.get("dep_scope"),
+        tool_input.get("dependency"),
+        tool_input.get("dep_scope"),
+    ):
+        if isinstance(raw_dep, str) and raw_dep.strip():
+            explicit.append(raw_dep.strip())
+
+    derived = derive_recovery_dependencies(
+        dependencies=explicit or None,
+        action=existing_action,
+        action_type=action_type,
+    )
+    resolved: list[str] = []
+    for dep in derived:
+        norm = resolve_scope(dep) or dep
+        if norm not in resolved:
+            resolved.append(norm)
+    return resolved
+
+
+def _resolve_authorization_candidate(
+    action_type: str,
+    tool_input: Mapping[str, Any],
+    existing_action: Any | None,
+    budgets: Mapping[str, Any],
+) -> str | None:
+    """Resolve the authorization-bound bucket id for a gated call, if any."""
+    from continuum.actions.idempotency import resolve_authorization_id
+    from continuum.budgets import AUTHORIZATION_BOUND_KEY
+
+    auth_section = budgets.get(AUTHORIZATION_BOUND_KEY)
+    by_type = auth_section.get(action_type, {}) if isinstance(auth_section, Mapping) else {}
+    if not isinstance(by_type, Mapping):
+        by_type = {}
+
+    candidates: list[str] = []
+    explicit_auth = tool_input.get("authorization_id")
+    if isinstance(explicit_auth, str) and explicit_auth in by_type:
+        candidates.append(explicit_auth)
+    recorded_auth = getattr(existing_action, "budget_authorization_id", None)
+    if isinstance(recorded_auth, str) and recorded_auth and recorded_auth not in candidates:
+        candidates.append(recorded_auth)
+    try:
+        derived = resolve_authorization_id(action_type, None, tool_input)
+    except Exception:
+        derived = None
+    if isinstance(derived, str) and derived not in candidates:
+        candidates.append(derived)
+
+    for candidate in candidates:
+        if candidate in by_type:
+            return candidate
+    return candidates[0] if candidates else None
+
+
+def check_action_budgets(
+    action_type: str,
+    tool_input: Mapping[str, Any],
+    *,
+    run_id: str,
+    events: Any | None = None,
+    budgets: Mapping[str, Any] | None = None,
+    budget_mode: str = "fail_closed",
+    recovery_ledger: Any | None = None,
+    dependency: str | None = None,
+    spec: Mapping[str, Any] | None = None,
+    existing_action: Any | None = None,
+) -> dict[str, Any] | None:
+    """Evaluate action-type, authorization-bound, and dependency budgets for one call."""
+    if budget_mode not in BUDGET_MODES:
+        raise GateConfigError(f"'budget_mode' must be one of {', '.join(BUDGET_MODES)}")
+    if budgets is None and recovery_ledger is None:
+        return None
+
+    from continuum.budgets import (
+        AUTHORIZATION_BOUND_KEY,
+        _max_for,
+        attempts_for_type,
+        evaluate_budget,
+        get_remaining,
+        max_attempts_for_dependency,
+        would_refuse,
+    )
+
+    cfg: Mapping[str, Any] = budgets or {}
+    spec_map = spec or {}
+    checks: list[dict[str, Any]] = []
+
+    if budgets is not None:
+        attempts_so_far = attempts_for_type(events, action_type) if events is not None else 0
+        allowed, used, limit = evaluate_budget(cfg, action_type, attempts_so_far)
+        remaining = max(0, limit - used)
+        checks.append(
+            {
+                "budget_type": "action_type",
+                "target": action_type,
+                "attempts": used,
+                "limit": limit,
+                "remaining": remaining,
+                "exhausted": not allowed,
+            }
+        )
+
+        auth_id = _resolve_authorization_candidate(action_type, tool_input, existing_action, cfg)
+        if auth_id is not None:
+            auth_section = cfg.get(AUTHORIZATION_BOUND_KEY)
+            by_type = auth_section.get(action_type, {}) if isinstance(auth_section, Mapping) else {}
+            entry = by_type.get(auth_id) if isinstance(by_type, Mapping) else None
+            if isinstance(entry, Mapping):
+                refused, _ = would_refuse(cfg, action_type, auth_id)
+                rem = get_remaining(cfg, action_type, auth_id)
+                auth_used = int(entry.get("counter", 0))
+                auth_limit = int(entry["max_attempts"])
+                auth_remaining = rem if rem is not None else max(0, auth_limit - auth_used)
+                auth_exhausted = bool(refused or auth_remaining == 0)
+            else:
+                auth_used = 0
+                auth_limit = _max_for(action_type, cfg)
+                auth_remaining = max(0, auth_limit)
+                auth_exhausted = auth_limit == 0
+            checks.append(
+                {
+                    "budget_type": "authorization",
+                    "target": f"{action_type}/{auth_id}",
+                    "authorization_id": auth_id,
+                    "attempts": auth_used,
+                    "limit": auth_limit,
+                    "remaining": auth_remaining,
+                    "exhausted": auth_exhausted,
+                }
+            )
+
+    deps = _resolve_gate_dependencies(
+        action_type=action_type,
+        tool_input=tool_input,
+        spec=spec_map,
+        existing_action=existing_action,
+        dependency=dependency,
+    )
+    for dep in deps:
+        dep_limit = max_attempts_for_dependency(cfg, dep) if budgets is not None else None
+        if recovery_ledger is not None:
+            dep_status = recovery_ledger.budget(
+                run_id,
+                dependency=dep,
+                dependency_budgets=cfg if budgets is not None else None,
+            )
+            if dep_limit is None and not dep_status.escalated and dep_status.attempts == 0:
+                continue
+            eff_limit = dep_limit if dep_limit is not None else dep_status.max_attempts
+            eff_used = dep_status.attempts
+            eff_remaining = 0 if dep_status.escalated else max(0, eff_limit - eff_used)
+            eff_exhausted = bool(dep_status.escalated or eff_remaining == 0)
+            checks.append(
+                {
+                    "budget_type": "dependency",
+                    "target": dep,
+                    "attempts": eff_used,
+                    "limit": eff_limit,
+                    "remaining": eff_remaining,
+                    "escalated": dep_status.escalated,
+                    "exhausted": eff_exhausted,
+                }
+            )
+        elif dep_limit is not None:
+            checks.append(
+                {
+                    "budget_type": "dependency",
+                    "target": dep,
+                    "attempts": 0,
+                    "limit": dep_limit,
+                    "remaining": max(0, dep_limit),
+                    "escalated": False,
+                    "exhausted": dep_limit == 0,
+                }
+            )
+
+    exhausted_checks = [c for c in checks if c["exhausted"]]
+    reason = ""
+    if exhausted_checks:
+        parts = [
+            f"{c['budget_type']} budget for {c['target']!r} "
+            f"({c['attempts']} of {c['limit']} used, remaining={c['remaining']})"
+            for c in exhausted_checks
+        ]
+        reason = f"BUDGET_EXHAUSTED: {'; '.join(parts)}"
+
+    return {
+        "budget_mode": budget_mode,
+        "exhausted": bool(exhausted_checks),
+        "reason": reason,
+        "checks": checks,
+        "exhausted_budgets": exhausted_checks,
+    }
+
+
+def _with_budget_status(decision: Decision, budget_status: dict[str, Any] | None) -> Decision:
+    """Attach budget status (and advisory warning when applicable) to a Decision."""
+    if budget_status is None:
+        return decision
+    reason = decision.reason
+    if (
+        decision.allow
+        and budget_status.get("exhausted")
+        and budget_status.get("budget_mode") == "advisory_only"
+    ):
+        reason = f"{reason} (advisory warning: {budget_status['reason']})"
+    return Decision(
+        allow=decision.allow,
+        reason=reason,
+        fork_candidates=decision.fork_candidates,
+        budget_status=budget_status,
+    )
+
+
 def _apply_second_model_consensus(
     decision: Decision,
     *,
@@ -595,15 +879,28 @@ def _apply_second_model_consensus(
             verifier=consensus_verifier,
         )
     except ValueError as exc:
-        return Decision(False, f"gate configuration error: {exc}")
+        return Decision(
+            False,
+            f"gate configuration error: {exc}",
+            budget_status=decision.budget_status,
+        )
 
     if not result.agreed:
         prefix = (
             "SECOND_MODEL_DISAGREED" if result.status == "disagreed" else "SECOND_MODEL_UNAVAILABLE"
         )
-        return Decision(False, f"{prefix}: {result.reason}", consensus=result)
+        return Decision(
+            False,
+            f"{prefix}: {result.reason}",
+            consensus=result,
+            budget_status=decision.budget_status,
+        )
     return Decision(
-        True, decision.reason, fork_candidates=decision.fork_candidates, consensus=result
+        True,
+        decision.reason,
+        fork_candidates=decision.fork_candidates,
+        consensus=result,
+        budget_status=decision.budget_status,
     )
 
 
@@ -621,6 +918,11 @@ def decide(
     second_model: SecondModelConfig | Mapping[str, Any] | None = None,
     consensus_verifier: Callable[[str], Any] | None = None,
     primary_reasoning: str | None = None,
+    events: Any | None = None,
+    budgets: Mapping[str, Any] | None = None,
+    budget_mode: str = "fail_closed",
+    recovery_ledger: Any | None = None,
+    dependency: str | None = None,
 ) -> Decision:
     """Decide whether one tool call may proceed.
 
@@ -631,12 +933,17 @@ def decide(
     lookup via the ledger's ``action_index`` also denies a duplicate that
     was completed in another run, which is the cross-run tenancy guarantee
     for memory writes (issue #565). Authority resurrection is also checked
-    when ``consumed_authorities`` is supplied (issue #289b). When ``method``
-    is supplied alongside per-method authorization rules, ``authorize_method``
-    enforces ``GET``-only by default unless mutating methods are opted in.
-    When ``second_model`` or ``consensus_verifier`` is provided for an allowed
-    gated call, second-model consensus runs before permitting execution.
+    when ``consumed_authorities`` is supplied (issue #289b). When ``budgets``
+    or ``recovery_ledger`` are supplied, action-type, authorization-bound,
+    and dependency budgets are enforced according to ``budget_mode``.
+    When ``method`` is supplied alongside per-method authorization rules,
+    ``authorize_method`` enforces ``GET``-only by default unless mutating
+    methods are opted in. When ``second_model`` or ``consensus_verifier`` is
+    provided for an allowed gated call, second-model consensus runs before
+    permitting execution.
     """
+    if budget_mode not in BUDGET_MODES:
+        raise GateConfigError(f"'budget_mode' must be one of {', '.join(BUDGET_MODES)}")
     verdict = _decide_core(
         config,
         tool_name,
@@ -647,6 +954,11 @@ def decide(
         consumed_authorities=consumed_authorities,
         method=method,
         authorizations=authorizations,
+        events=events,
+        budgets=budgets,
+        budget_mode=budget_mode,
+        recovery_ledger=recovery_ledger,
+        dependency=dependency,
     )
     if not verdict.allow:
         return verdict
@@ -684,6 +996,11 @@ def _decide_core(
     consumed_authorities: Mapping[str, Any] | None = None,
     method: str | None = None,
     authorizations: Mapping[str, Any] | None = None,
+    events: Any | None = None,
+    budgets: Mapping[str, Any] | None = None,
+    budget_mode: str = "fail_closed",
+    recovery_ledger: Any | None = None,
+    dependency: str | None = None,
 ) -> Decision:
     """Evaluate ledger, authority, and key rules prior to second-model consensus."""
     # Authority resurrection check (issue #289b): if any string value in the
@@ -720,9 +1037,50 @@ def _decide_core(
     action_type = spec.get("action_type") or tool_name
     try:
         rendered = render_key(spec["key_template"], tool_input)
-        _expected_key(action_type, run_id, rendered)
+        expected_key = _expected_key(action_type, run_id, rendered)
     except GateConfigError as exc:
         return Decision(False, f"gate configuration error: {exc}")
+
+    budget_status = check_action_budgets(
+        action_type,
+        tool_input,
+        run_id=run_id,
+        events=events,
+        budgets=budgets,
+        budget_mode=budget_mode,
+        recovery_ledger=recovery_ledger,
+        dependency=dependency,
+        spec=spec,
+        existing_action=actions_by_key.get(expected_key),
+    )
+    if budget_status is not None and budget_status["exhausted"] and budget_mode == "fail_closed":
+        return Decision(False, budget_status["reason"], budget_status=budget_status)
+
+    result = _decide_guard(
+        tool_name=tool_name,
+        spec=spec,
+        action_type=action_type,
+        rendered=rendered,
+        tool_input=tool_input,
+        run_id=run_id,
+        actions_by_key=actions_by_key,
+        storage=storage,
+    )
+    return _with_budget_status(result, budget_status)
+
+
+def _decide_guard(
+    *,
+    tool_name: str,
+    spec: Mapping[str, Any],
+    action_type: str,
+    rendered: str,
+    tool_input: Mapping[str, Any],
+    run_id: str,
+    actions_by_key: Mapping[str, Any],
+    storage: Any | None = None,
+) -> Decision:
+    """Evaluate claim, dedup, and reconciliation guards for one gated call."""
 
     # Memory-store keys are global to the backing store, not to the run.
     # Besides the local ``actions_by_key`` check below, consult the ledger's

@@ -380,8 +380,16 @@ def test_crud_all_five_methods_memory_keys_204_404_and_audit_log(
                 e for e in store.read_all_events("run_crud") if e.type is EventType.TOOL_COMPLETED
             ]
         # GET + 4 successful mutations + 1 404 mutation with audit_events=True
-        mutating_events = [e for e in tool_events if e.payload.get("method") in ("POST", "PUT", "PATCH", "DELETE")]
-        assert [e.payload["method"] for e in mutating_events] == ["POST", "PUT", "PATCH", "DELETE", "DELETE"]
+        mutating_events = [
+            e for e in tool_events if e.payload.get("method") in ("POST", "PUT", "PATCH", "DELETE")
+        ]
+        assert [e.payload["method"] for e in mutating_events] == [
+            "POST",
+            "PUT",
+            "PATCH",
+            "DELETE",
+            "DELETE",
+        ]
         for ev in mutating_events:
             assert ev.payload["key"]
             assert ev.payload["request_hash"]

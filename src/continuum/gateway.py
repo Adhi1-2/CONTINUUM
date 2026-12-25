@@ -324,7 +324,9 @@ def load_gateway_config(path: Path) -> list[Route]:
             routes.append(
                 Route(
                     host=host,
-                    methods=tuple(m.upper() for m in entry.get("methods", DEFAULT_UPSTREAM_METHODS)),
+                    methods=tuple(
+                        m.upper() for m in entry.get("methods", DEFAULT_UPSTREAM_METHODS)
+                    ),
                     prefix=prefix,
                     action_type=action_type,
                     key_template=kt,
@@ -367,7 +369,11 @@ def _reject_colliding_routes(location: Path, routes: list[Route]) -> None:
     seen: dict[tuple[str, str | None, str, str], str] = {}
     for route in routes:
         name, port = _normalize_host(route.host, route.scheme)
-        scope_path = route.path_template if route.path_template is not None else _normalize_path(route.prefix)
+        scope_path = (
+            route.path_template
+            if route.path_template is not None
+            else _normalize_path(route.prefix)
+        )
         for method in route.methods:
             key = (name, port, scope_path, method)
             earlier = seen.get(key)
@@ -1117,7 +1123,9 @@ class GatewayServer:
                     from continuum.actions.ledger import ActionLedger
 
                     scheme = decision.route.scheme
-                    path_params = _extract_path_params(decision.route.path_template, self.path) or {}
+                    path_params = (
+                        _extract_path_params(decision.route.path_template, self.path) or {}
+                    )
                     upstream_path = _resolve_upstream_path(decision.route, self.path, path_params)
                     parts = urlsplit(f"{scheme}://{decision.route.host}{upstream_path}")
                     import http.client as http_client
