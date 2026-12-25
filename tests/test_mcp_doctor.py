@@ -1638,3 +1638,21 @@ def test_an_entry_in_a_well_formed_servers_container_is_returned(tmp_path: Path)
     settings.write_text(json.dumps({"mcpServers": {SERVER_NAME: entry}}), encoding="utf-8")
 
     assert doctor._entry_at(settings, "claude-code", "project", tmp_path) == entry
+
+
+def test_registration_database_arms() -> None:
+    """_registration_database returns --db path or None for empty/missing args (#2484)."""
+    from continuum.mcp.doctor import _registration_database
+
+    assert _registration_database({}, "claude-code") is None
+    assert (
+        _registration_database({"command": "continuum-mcp", "args": ["--db"]}, "claude-code")
+        is None
+    )
+    assert (
+        _registration_database(
+            {"command": "continuum-mcp", "args": ["--db", "/tmp/c.db"]},
+            "claude-code",
+        )
+        == "/tmp/c.db"
+    )
