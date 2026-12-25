@@ -69,7 +69,7 @@ Inside, a 3x3 grid of cards:
 
 Row 1:
 - Extractors  (subtitle: Deterministic, LLM optional)
-- Event Log   (subtitle: hash-chained, 60 event types)  <- HIGHLIGHT this card
+- Event Log   (subtitle: hash-chained, 61 event types)  <- HIGHLIGHT this card
   with an orange border; it is the source of truth
 - Action Ledger (subtitle: claim, perform, complete)
 
@@ -84,7 +84,7 @@ Row 3:
 - Security (subtitle: canonical hashing, provenance)
 
 MCP pill (small rounded bar at the top-right inside the SDK container):
-- Text: "MCP server: deny by default, 14 tools (3 read-only, 11 mutating)"
+- Text: "MCP server: deny by default, 20 tools (5 read-only, 15 mutating)"
 
 ### Tier 4: two cards side by side
 Left card:
@@ -128,7 +128,7 @@ Do not draw arrows between every pair of cards; only the relationships above.
   SemanticPolicy, ContextPressurePolicy, HybridPolicy (Hybrid is the default).
 - The 3 reconcilers: ProbeReconciler, ManualReconciler, AssumeNotOccurredReconciler.
   There is no "AssumeOccurred".
-- The 60 event types (do not list them all on the diagram; this is just to
+- The 61 event types (do not list them all on the diagram; this is just to
   prevent invention): RUN_STARTED, RUN_COMPLETED, RUN_ABORTED, TASK_UPDATED,
   RUN_FORKED, RUN_RESTORED, RUN_MERGED, TOOL_CALLED,
   TOOL_COMPLETED, TOOL_FAILED, DECISION_CREATED,
@@ -141,7 +141,7 @@ Do not draw arrows between every pair of cards; only the relationships above.
   RECOVERY_COMPLETED, RECOVERY_BLOCKED, REVIEW_CONFIRMED,
   REASONING_SUMMARY, EVENT_LOG_ANCHORED, PERCEPTION_OBSERVED,
   BRANCH_RESOLVED, ACTION_RECORDED, ACTION_RECONCILED,
-  ACTION_COMPENSATED, GRANT_DENIED, LIVENESS_SILENCE_DETECTED,
+  ACTION_COMPENSATED, AMENDMENT, GRANT_DENIED, LIVENESS_SILENCE_DETECTED,
   LIVENESS_RECOVERED, RISK_OBSERVED, AUTHORITY_CONSUMED,
   AUTHORITY_RECONCILED, ATTEMPT_LESSON, TRAJECTORY_REPORT,
   PLAN_UPSERT, MEMORY_TOMBSTONED, NOTIFICATION_SENT,

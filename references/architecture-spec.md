@@ -80,7 +80,7 @@ Thin wrappers that translate a framework's native loop into CONTINUUM calls.
 These are optional. An agent can also call the SDK or MCP server directly.
 
 ### 3.3 MCP server (stdio, deny by default)
-A Model Context Protocol server exposing 14 tools. It is read-only by default.
+A Model Context Protocol server exposing 20 tools. It is read-only by default.
 - Read-only tools (3): continuum_validate, continuum_resume,
   continuum_list_actions.
 - Mutating tools (11): continuum_record_progress, continuum_checkpoint,
@@ -106,7 +106,7 @@ Turn agent output into structured state deltas.
 - Append-only, hash-chained: each event stores the digest of the prior event,
   so tampering is detectable.
 - verify() re-walks the chain and localizes the first corrupted event.
-- 60 event types span the full lifecycle. The complete set:
+- 61 event types span the full lifecycle. The complete set:
   RUN_STARTED, RUN_COMPLETED, RUN_ABORTED, TASK_UPDATED,
   RUN_FORKED, RUN_RESTORED, RUN_MERGED, TOOL_CALLED,
   TOOL_COMPLETED, TOOL_FAILED, DECISION_CREATED,
@@ -119,7 +119,7 @@ Turn agent output into structured state deltas.
   RECOVERY_COMPLETED, RECOVERY_BLOCKED, REVIEW_CONFIRMED,
   REASONING_SUMMARY, EVENT_LOG_ANCHORED, PERCEPTION_OBSERVED,
   BRANCH_RESOLVED, ACTION_RECORDED, ACTION_RECONCILED,
-  ACTION_COMPENSATED, GRANT_DENIED, LIVENESS_SILENCE_DETECTED,
+  ACTION_COMPENSATED, AMENDMENT, GRANT_DENIED, LIVENESS_SILENCE_DETECTED,
   LIVENESS_RECOVERED, RISK_OBSERVED, AUTHORITY_CONSUMED,
   AUTHORITY_RECONCILED, ATTEMPT_LESSON, TRAJECTORY_REPORT,
   PLAN_UPSERT, MEMORY_TOMBSTONED, NOTIFICATION_SENT,
@@ -289,7 +289,7 @@ Third tier: one large container labeled "CONTINUUM SDK". Inside it, a 3x3 grid:
   Row 2: State Engine, Checkpoint Manager, Environment
   Row 3: Validator, Recovery Engine, Security
   Place a pill at the top-right of the SDK container: "MCP server: deny by
-  default, 14 tools (3 read-only, 11 mutating)".
+  default, 20 tools (5 read-only, 15 mutating)".
 Fourth tier: two boxes side by side: "Durable Storage (SQLite, WAL)" and
   "External Systems (GitHub, email, APIs)".
 Bottom tier: one centered box "Resume (bounded recovery context)".

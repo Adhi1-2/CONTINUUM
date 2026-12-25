@@ -32,7 +32,7 @@ flowchart TB
     subgraph seams["Five integration seams"]
         direction TB
         ad["1. In-process adapters<br/>adapters/, intercept_action and wrap_tool"]
-        mcp["2. MCP stdio server<br/>mcp/server.py, 14 tools, caller allowlist,<br/>deny by default"]
+        mcp["2. MCP stdio server<br/>mcp/server.py, caller allowlist,<br/>deny by default"]
         hooks["3. CLI lifecycle hooks<br/>hooks.py and clienthooks.py"]
         gw["4. HTTP gateway<br/>gateway.py, claim before fire over HTTP"]
         otel["5. OTel bridge<br/>otel.py, spans become evidence"]
@@ -49,7 +49,7 @@ flowchart TB
     %% ---------- durable core ----------
     subgraph core["Durable core: one hash-chained log"]
         direction LR
-        elog[("Event log<br/>events.py, 60 event types")]
+        elog[("Event log<br/>events.py, 61 event types")]
         state["State engine<br/>state/, project and staleness validation"]
         ckpt["Checkpoint manager<br/>checkpoint/, 6 policies, RECOVERY anchors"]
         rec["Recovery engine<br/>recovery/, 7 modes, sealed contract"]
@@ -161,7 +161,7 @@ environment resumes cleanly, and its exit code is 0.
 |:--|:--|:--|
 | Schema version | 7 | `SCHEMA_VERSION` in `src/continuum/storage/migrations.py` |
 | Event types | 61 | `EventType` in `src/continuum/events.py` |
-| MCP tools | 14 total, 3 read-only (`validate`, `resume`, `list_actions`) and 11 mutating | `@server.tool(...)` decorators in `src/continuum/mcp/server.py` |
+| MCP tools | 20 total, 5 read-only (`validate`, `resume`, `list_actions`, `assess_recovery`, `recovery_advisory`) and 15 mutating | `@server.tool(...)` decorators in `src/continuum/mcp/server.py` |
 | CLI commands | 59 | `add(...)` registrations in `src/continuum/cli/main.py` |
 | Recovery modes | 7, max severity wins, `RESUME` safest through `ABORT` most severe | `RecoveryMode` in `src/continuum/recovery/engine.py` |
 | Checkpoint policies | 6 (`Manual`, `Interval`, `Event`, `Semantic`, `ContextPressure`, `Hybrid`) | `src/continuum/checkpoint/policy.py` |

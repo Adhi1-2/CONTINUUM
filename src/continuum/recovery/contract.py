@@ -387,6 +387,7 @@ def build_contract(
     evidence: list[str] | None = None,
     scope: Iterable[str] | None = None,
     budget: BudgetStatus | None = None,
+    budget_notes: Iterable[str] = (),
     post_checkpoint_observations: list[dict[str, Any]] | None = None,
     liveness: dict[str, object] | None = None,
     triggering_risks: list[str] | None = None,
@@ -486,6 +487,9 @@ def build_contract(
     # the localization applied when it did not (issue #744).
     if budget is not None:
         evidence = [*evidence, render_budget(budget)]
+    for note in budget_notes:
+        if note and note not in evidence:
+            evidence = [*evidence, note]
 
     contract = RecoveryContract(
         run_id=run_id,

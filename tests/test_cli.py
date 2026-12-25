@@ -24,7 +24,7 @@ from continuum.checkpoint import CheckpointManager
 from continuum.cli import ExitCode, main
 from continuum.cli.exitcodes import exit_code_for
 from continuum.environment import StaticProvider, capture
-from continuum.events import EventType
+from continuum.events import Event, EventType, IntegrityReport, IntegrityViolation
 from continuum.models import Finding, RecoveryMode, Run, StateCheckpoint
 from continuum.storage import SQLiteStorage
 
@@ -1957,3 +1957,452 @@ def test_trailing_json_works_on_a_command_that_never_declared_it(db: str) -> Non
     assert trailing_code == ExitCode.OK, trailing_out
     assert global_code == ExitCode.OK, global_out
     assert json.loads(trailing_out) == json.loads(global_out)
+
+
+def test_resume_no_run_id_and_no_active_run(tmp_path: Path) -> None:
+    """``resume`` with no run id and no active run exits 2 with guidance on stderr (#2098)."""
+    empty_db = str(tmp_path / "empty.db")
+    with SQLiteStorage(empty_db):
+        pass
+
+    code, out, err = run("--db", empty_db, "resume")
+    assert code == 2
+    assert out == ""
+    assert "No active run to resume." in err
+    assert "continuum start <run_id>" in err
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["completed", "aborted", "failed", "crashed"],
+)
+def test_resume_terminal_run_refusal(db: str, status: str) -> None:
+    """Terminal runs must exit UNSAFE (31) in both text and JSON modes (#2098)."""
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE runs SET status = ? WHERE run_id = ?", (status, "run_1"))
+        conn.commit()
+
+    code, out, err = run("--db", db, "resume", "run_1")
+    assert code == ExitCode.UNSAFE, err
+    assert f"Run run_1 is terminal ({status}); nothing to resume." in out
+
+    jcode, jout, jerr = run("--db", db, "--json", "resume", "run_1")
+    assert jcode == ExitCode.UNSAFE, jerr
+    payload = json.loads(jout)
+    assert payload["run_id"] == "run_1"
+    assert payload["status"] == status
+    assert payload["error"] == "terminal_run"
+    assert payload["safe"] is False
+
+
+def test_resume_attestation_gates(db: str, tmp_path: Path) -> None:
+    """Bad or missing attestations and identity flags without --attest fail closed (#2098)."""
+    missing = tmp_path / "missing.json"
+    code, out, _ = run("--db", db, "--json", "resume", "run_1", "--attest", str(missing))
+    assert code == ExitCode.UNSAFE
+    payload = json.loads(out)
+    assert payload["mode"] == "request_human"
+    assert payload["safe"] is False
+    assert "Attestation file not found" in payload["reason"]
+
+    garbage = tmp_path / "garbage.json"
+    garbage.write_text("{not valid json", encoding="utf-8")
+    code, out, _ = run("--db", db, "--json", "resume", "run_1", "--attest", str(garbage))
+    assert code == ExitCode.UNSAFE
+    payload = json.loads(out)
+    assert payload["mode"] == "request_human"
+    assert payload["safe"] is False
+    assert "Failed to parse attestation JSON" in payload["reason"]
+
+    invalid_attest = tmp_path / "invalid_attest.json"
+    invalid_attest.write_text(json.dumps({"not": "an attestation"}), encoding="utf-8")
+    code, out, _ = run("--db", db, "--json", "resume", "run_1", "--attest", str(invalid_attest))
+    assert code == ExitCode.UNSAFE
+    payload = json.loads(out)
+    assert payload["mode"] == "request_human"
+    assert payload["safe"] is False
+    assert "Attestation verification failed" in payload["reason"]
+
+    code, _, err = run(
+        "--db", db, "resume", "run_1", "--require-workload-identity", "spiffe://example.org/a"
+    )
+    assert code == ExitCode.ERROR
+    assert "require --attest" in err
+
+
+def test_resume_workload_provider_unavailable(db: str, tmp_path: Path) -> None:
+    """An unresolvable --workload-provider refuses with UNSAFE rather than crashing (#2098)."""
+    attest_file = tmp_path / "attest.json"
+    attest_file.write_text(json.dumps({"dummy": True}), encoding="utf-8")
+
+    code, out, _ = run(
+        "--db",
+        db,
+        "--json",
+        "resume",
+        "run_1",
+        "--workload-provider",
+        "nosuchprovider",
+        "--attest",
+        str(attest_file),
+    )
+    assert code == ExitCode.UNSAFE
+    payload = json.loads(out)
+    assert payload["mode"] == "request_human"
+    assert payload["safe"] is False
+    assert "Workload identity provider unavailable" in payload["reason"]
+
+
+def test_resume_pinning_value_error(db: str) -> None:
+    """Invalid --pinning payload returns ExitCode.ERROR with error message on stderr (#2098)."""
+    code, _, err = run("--db", db, "resume", "run_1", "--env", "dataset=v3", "--pinning", "123")
+    assert code == ExitCode.ERROR
+    assert "error: --pinning:" in err
+
+
+def test_resume_advisory_and_lesson_fallbacks(db: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Failures in prefix_trust advisory or record_attempt_lesson never break resume (#2098)."""
+    import continuum.analysis.prefix_trust as prefix_trust_mod
+    import continuum.recovery.summary as summary_mod
+
+    def _boom_trust(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("trust boom")
+
+    def _boom_lesson(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("lesson boom")
+
+    monkeypatch.setattr(prefix_trust_mod, "trust_over_prefix", _boom_trust)
+    monkeypatch.setattr(summary_mod, "record_attempt_lesson", _boom_lesson)
+
+    code, out, err = run("--db", db, "--json", "resume", "run_1", "--env", "dataset=v3")
+    assert code == ExitCode.OK, err
+    payload = json.loads(out)
+    assert payload["advisory"] == {
+        "trust_score": 1.0,
+        "breakdown": {"role": 1.0, "goal": 1.0, "evidence": 1.0},
+    }
+
+    # Trigger a non-RESUME decision with a repair plan so --repair calls record_attempt_lesson.
+    code_repair, _, err_repair = run(
+        "--db", db, "--json", "resume", "run_1", "--repair", "--env", "dataset=v999"
+    )
+    assert code_repair != ExitCode.ERROR, err_repair
+    assert "Repair plan recorded" in err_repair
+
+
+# --- cmd_provenance fallback, subagent, and compaction summary (#2578) ------ #
+
+
+def test_provenance_falls_back_to_read_events_when_read_all_events_raises(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _ReadAllFailsStorage(SQLiteStorage):
+        def __init__(self, path: str) -> None:
+            super().__init__(path)
+            self.used_fallback = False
+
+        def read_all_events(self, run_id: str) -> list[Event]:
+            raise RuntimeError("archive unavailable")
+
+        def read_events(self, run_id: str) -> list[Event]:
+            self.used_fallback = True
+            return super().read_events(run_id)
+
+    fallback_store = _ReadAllFailsStorage(db)
+    monkeypatch.setattr(
+        sys.modules["continuum.cli.main"], "open_storage", lambda _db: fallback_store
+    )
+
+    code, out, err = run("--db", db, "provenance", "run_1")
+    assert code == ExitCode.OK, err
+    assert fallback_store.used_fallback is True
+    assert "provenance DAG" in out
+    assert "EVIDENCE_ADDED:paper_128" in out
+
+
+def test_provenance_text_renders_subagent_span_line(db: str) -> None:
+    with SQLiteStorage(db) as store:
+        store.append_event(
+            "run_1",
+            EventType.SUBAGENT_SPAWNED,
+            {"subagent_run_id": "sub_12345678", "task_description": "Verify sub-task"},
+        )
+        store.append_event(
+            "run_1",
+            EventType.SUBAGENT_COMPLETED,
+            {"subagent_run_id": "sub_12345678", "result_summary": "done"},
+        )
+
+    code, out, err = run("--db", db, "provenance", "run_1")
+    assert code == ExitCode.OK, err
+    assert "subagent sub_1234  status=completed" in out
+
+
+def test_provenance_text_skips_non_numeric_compacted_events_in_summary(db: str) -> None:
+    with SQLiteStorage(db) as store:
+        store.append_event(
+            "run_1",
+            EventType.PRECOMPACT_HOOK,
+            {"retained_events": 1, "compacted_events": "bad-count"},
+        )
+        store.append_event(
+            "run_1",
+            EventType.PRECOMPACT_HOOK,
+            {"retained_events": 2, "compacted_events": 4},
+        )
+
+    code, out, err = run("--db", db, "provenance", "run_1")
+    assert code == ExitCode.OK, err
+    assert "context compacted: 2 compaction(s), 4 pre-compaction event(s) summarised" in out
+
+
+# --- cmd_replay plan and active-run validation arms (#2577) ----------------- #
+
+
+def test_replay_rejects_both_plan_and_from_resume(db: str, tmp_path: Path) -> None:
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text("{}", encoding="utf-8")
+    code, out, err = run("--db", db, "replay", "run_1", "--plan", str(plan_file), "--from-resume")
+    assert code == ExitCode.ERROR
+    assert out == ""
+    assert "pass either --plan or --from-resume, not both" in err
+
+
+def test_replay_from_resume_resolves_active_run_and_requires_run_id_when_none(
+    db: str, tmp_path: Path
+) -> None:
+    code, out, err = run("--db", db, "--json", "replay", "--from-resume", "--env", "dataset=v3")
+    assert code == ExitCode.OK, err
+    payload = json.loads(out)
+    assert payload["run_id"] == "run_1"
+    assert payload["simulated"] is True
+
+    empty_db = str(tmp_path / "empty.db")
+    with SQLiteStorage(empty_db):
+        pass
+    code_empty, _, err_empty = run("--db", empty_db, "replay", "--from-resume")
+    assert code_empty == ExitCode.ERROR
+    assert "replay requires a run_id (positional or --run-id)" in err_empty
+
+    code_plain, _, err_plain = run("--db", db, "replay")
+    assert code_plain == ExitCode.ERROR
+    assert "replay requires a run_id (positional or --run-id)" in err_plain
+
+
+def test_replay_invalid_or_missing_plan_returns_error(db: str, tmp_path: Path) -> None:
+    missing_plan = tmp_path / "missing_plan.json"
+    code_missing, _, err_missing = run("--db", db, "replay", "run_1", "--plan", str(missing_plan))
+    assert code_missing == ExitCode.ERROR
+    assert "repair plan file not found" in err_missing
+
+    bad_plan = tmp_path / "bad_plan.json"
+    bad_plan.write_text("{not valid json", encoding="utf-8")
+    code_bad, _, err_bad = run("--db", db, "replay", "run_1", "--plan", str(bad_plan))
+    assert code_bad == ExitCode.ERROR
+    assert "is not valid JSON" in err_bad
+
+
+def test_attest_refuses_empty_run_and_missing_key(
+    db: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """cmd_attest refuses a run with no events and a call with no signing key (#2529)."""
+    empty_db = str(tmp_path / "empty_attest.db")
+    with SQLiteStorage(empty_db) as store:
+        store.create_run(Run(run_id="run_empty", goal="No events yet"))
+
+    code_empty, _, err_empty = run("--db", empty_db, "attest", "run_empty")
+    assert code_empty == ExitCode.ERROR
+    assert "has no events to attest" in err_empty
+
+    monkeypatch.delenv("CONTINUUM_SIGNER_KEY", raising=False)
+    code_nokey, _, err_nokey = run("--db", db, "attest", "run_1")
+    assert code_nokey == ExitCode.ERROR
+    assert "no signing key" in err_nokey
+
+
+def test_attest_refuses_incomplete_chain_without_head_hash() -> None:
+    """cmd_attest raises ValueError if the head event lacks a hash (#2529)."""
+    import argparse
+    from types import SimpleNamespace
+
+    from continuum.cli.main import cmd_attest
+
+    class _FakeStore:
+        def get_run(self, run_id: str) -> Run:
+            return Run(run_id=run_id, goal="Broken chain")
+
+        def read_events(self, _run_id: str) -> list[object]:
+            return [SimpleNamespace(sequence=1, hash=None)]
+
+    args = argparse.Namespace(run_id="run_broken", key=None)
+    with pytest.raises(ValueError, match="head event has no hash; the chain is incomplete"):
+        cmd_attest(args, _FakeStore(), io.StringIO(), io.StringIO())  # type: ignore[arg-type]
+
+
+def test_attest_spiffe_error_and_success_with_stdout_json(
+    db: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """cmd_attest reports SPIFFE errors and writes attestation JSON to stdout (#2529)."""
+    from continuum.security import workload_identity as wi_mod
+    from continuum.security.attestation import generate_keypair
+
+    priv_pem, _ = generate_keypair()
+    key_file = tmp_path / "signer.pem"
+    key_file.write_text(priv_pem, encoding="utf-8")
+
+    monkeypatch.delenv("SPIFFE_ENDPOINT_SOCKET", raising=False)
+    code_err, _, err = run(
+        "--db",
+        db,
+        "attest",
+        "run_1",
+        "--key",
+        str(key_file),
+        "--spiffe",
+    )
+    assert code_err == ExitCode.ERROR
+    assert "cannot acquire workload identity" in err
+
+    monkeypatch.setattr(
+        wi_mod,
+        "resolve_workload_provider",
+        lambda _name: wi_mod.FakeWorkloadIdentityProvider("spiffe://example.org/ns/prod/sa/worker"),
+    )
+    code_ok, out, err_ok = run(
+        "--db",
+        db,
+        "attest",
+        "run_1",
+        "--key",
+        str(key_file),
+        "--spiffe",
+    )
+    assert code_ok == ExitCode.OK, err_ok
+    doc = json.loads(out)
+    assert doc["run_id"] == "run_1"
+    assert doc["trusted_through_seq"] > 0
+    assert doc["workload_identity"]["spiffe_id"] == "spiffe://example.org/ns/prod/sa/worker"
+
+
+# --- cmd_verify action-index and violation-truncation arms (#2576) ---------- #
+
+
+def test_verify_repair_index_requires_index_flag(db: str) -> None:
+    code, out, err = run("--db", db, "verify", "run_1", "--repair-index")
+    assert code == ExitCode.ERROR
+    assert out == ""
+    assert "error: --repair-index requires --index" in err
+
+
+def test_verify_truncates_more_than_twenty_integrity_violations(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _ManyViolationsStorage(SQLiteStorage):
+        def verify_events(self, run_id: str, *, deep: bool = False) -> IntegrityReport:
+            violations = [
+                IntegrityViolation(
+                    kind="hash_mismatch",
+                    run_id=run_id,
+                    sequence=i + 1,
+                    detail=f"detail {i + 1}",
+                )
+                for i in range(22)
+            ]
+            return IntegrityReport(
+                ok=False,
+                checked=25,
+                violations=violations,
+                trusted_through={run_id: 0},
+            )
+
+    monkeypatch.setattr(
+        sys.modules["continuum.cli.main"],
+        "open_storage",
+        lambda _db: _ManyViolationsStorage(db),
+    )
+
+    code, out, err = run("--db", db, "verify", "run_1")
+    assert code == ExitCode.CORRUPTED, err
+    assert "INTEGRITY FAILURE: 22 violation(s)" in out
+    assert "... and 2 more violation(s) omitted, see --json for full list" in out
+    assert "seq 20:" in out
+    assert "seq 21:" not in out
+
+
+def test_verify_action_index_drift_repair_clean_and_no_helper_arms(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _IndexStorage(SQLiteStorage):
+        def __init__(self, path: str, *, drift: int) -> None:
+            super().__init__(path)
+            self._drift = drift
+            self.drift_reads = 0
+
+        def action_index_drift(self) -> int:
+            self.drift_reads += 1
+            return self._drift
+
+        def rebuild_action_index(self) -> int:
+            fixed = self._drift
+            self._drift = 0
+            return fixed
+
+    cli_main = sys.modules["continuum.cli.main"]
+
+    clean_store = _IndexStorage(db, drift=0)
+    monkeypatch.setattr(cli_main, "open_storage", lambda _db: clean_store)
+    code_clean, out_clean, err_clean = run("--db", db, "verify", "run_1", "--index")
+    assert code_clean == ExitCode.OK, err_clean
+    assert "[ok] action index matches the log" in out_clean
+
+    drifted_store = _IndexStorage(db, drift=3)
+    monkeypatch.setattr(cli_main, "open_storage", lambda _db: drifted_store)
+    code_drift, out_drift, err_drift = run("--db", db, "verify", "run_1", "--index")
+    assert code_drift == ExitCode.OK, err_drift
+    assert (
+        "[!!] action index drifted from the log (3 row(s)); run with --repair-index to rebuild it"
+    ) in out_drift
+
+    repair_store = _IndexStorage(db, drift=3)
+    monkeypatch.setattr(cli_main, "open_storage", lambda _db: repair_store)
+    code_repair, out_repair, err_repair = run(
+        "--db", db, "--json", "verify", "run_1", "--index", "--repair-index"
+    )
+    assert code_repair == ExitCode.OK, err_repair
+    assert repair_store.drift_reads == 2
+    assert json.loads(out_repair)["action_index_drift"] == 0
+
+    repair_text_store = _IndexStorage(db, drift=2)
+    monkeypatch.setattr(cli_main, "open_storage", lambda _db: repair_text_store)
+    code_rt, out_rt, err_rt = run("--db", db, "verify", "run_1", "--index", "--repair-index")
+    assert code_rt == ExitCode.OK, err_rt
+    assert "[ok] action index repaired from the log (2 row(s) corrected)" in out_rt
+    assert repair_text_store.drift_reads == 2
+
+    class _NoIndexStorage:
+        def __init__(self, inner: SQLiteStorage) -> None:
+            self._inner = inner
+
+        def get_run(self, run_id: str) -> object:
+            return self._inner.get_run(run_id)
+
+        def verify_events(self, run_id: str, *, deep: bool = False) -> IntegrityReport:
+            return self._inner.verify_events(run_id, deep=deep)
+
+        def read_archived_events(self, run_id: str) -> list[object]:
+            return list(self._inner.read_archived_events(run_id))
+
+        def read_events(self, run_id: str) -> list[object]:
+            return list(self._inner.read_events(run_id))
+
+        def close(self) -> None:
+            self._inner.close()
+
+    monkeypatch.setattr(cli_main, "open_storage", lambda path: _NoIndexStorage(SQLiteStorage(path)))
+    code_no_idx, out_no_idx, err_no_idx = run("--db", db, "verify", "run_1", "--index")
+    assert code_no_idx == ExitCode.OK, err_no_idx
+    assert "[auto] this engine maintains no action index" in out_no_idx

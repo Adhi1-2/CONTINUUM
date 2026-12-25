@@ -25,15 +25,31 @@ Welcome. This guide gets you from clone to green tests without re-deriving conte
 ## Running checks
 
 Install once with `uv sync --extra dev` (or `pip install -e ".[dev]"`).
+For CI-equivalent coverage also install the `otel` extra
+(`uv sync --extra dev --extra otel` or `pip install -e ".[dev,otel]"`):
+CI installs `[dev,otel]`, and a dev-only install has no
+`opentelemetry-sdk`, so `tests/test_otel_span_processor.py` skips
+wholesale via `pytest.importorskip`.
 
 - Recommended: install the [pre-commit hooks](../CONTRIBUTING.md#pre-commit-hooks-optional-but-recommended) before committing.
 - Run all tests: `uv run pytest` or `pytest -q`. Expect `~4,100 passed, ~0 skipped`
-  on main at this writing (`~4400` collected).
+  on main at this writing (`~6251` collected).
   <!-- generated via: pytest --collect-only -q; pytest -q -->
   Skips are environmental (Postgres without `CONTINUUM_TEST_POSTGRES_DSN`, adapter tests without `langgraph` or `openai-agents`).
+- Run the full suite in parallel (the fast path, and the command CI runs):
+  `uv run pytest -n auto --tb=short -q` or `pytest -n auto --tb=short -q`.
+  `-n auto` spreads tests over one worker per CPU core, so output order varies
+  between runs and the summary is grouped by worker. Rerun a parallel-only
+  failure serially (single test or file) before debugging it. A serial full
+  run takes roughly 9 minutes on an M-series Mac. This run is CI-equivalent
+  only with the `otel` extra installed (above); a dev-only install skips
+  the OTel span-processor tests that CI runs.
 - Run a single area: `uv run pytest tests/test_checkpoint_phase4.py -v`
 - Fast loop (skip slow integration tests): `uv run pytest -m "not slow"` or `pytest -q -m "not slow"`
-- Full suite (as CI runs it, slow tests included): `uv run pytest` or `pytest -q`
+- Full suite serially (the local default, slow tests included): `uv run pytest` or `pytest -q`.
+  Serial is the default because `addopts` in `pyproject.toml` carries no worker
+  count: one process, collection order, deterministic output, and no worker
+  startup cost on one-file runs. See "Running the Tests" in `CONTRIBUTING.md`.
 - Lint: `uv run ruff check src/ tests/ examples/ scripts/ demo-run/`
 - Format check: `uv run ruff format --check src/ tests/ examples/ scripts/ demo-run/`
 - Auto fix lint and format: `uv run ruff check --fix src/ tests/ examples/ scripts/ demo-run/` then `uv run ruff format src/ tests/ examples/ scripts/ demo-run/`
@@ -47,7 +63,7 @@ To get an automated maintainer review, assign `anya-research` as a reviewer or c
 
 ## Issue labels and where to pick work
 
-Phase issues use labels like `phase-1`, `phase-2`, `phase-3`, `phase-4`, `phase-5`, `phase-6`, and `benchmark`. Filter with `gh issue list --label phase-2` or via the web label view. Small isolated fixes live under `good first issue` and the open contributor issues listed in `docs/CONTINUUM_MASTER_PLAN.md` section 5.1. Before opening a new issue or PR, check `.github/ISSUE_TEMPLATE/` and `.github/PULL_REQUEST_TEMPLATE.md` for the actual templates and follow them exactly.
+Phase issues use labels like `phase-1`, `phase-2`, `phase-3`, `phase-4`, `phase-5`, `phase-6`, and `benchmark`. Filter with `gh issue list --label phase-2` or via the web label view. Small isolated fixes live under `good first issue` in the [live issue tracker](https://github.com/Under-Research-Labs/CONTINUUM/issues?q=is%3Aopen+label%3A%22good+first+issue%22) and the pinned start-here issue [#2288](https://github.com/Under-Research-Labs/CONTINUUM/issues/2288). Before opening a new issue or PR, check `.github/ISSUE_TEMPLATE/` and `.github/PULL_REQUEST_TEMPLATE.md` for the actual templates and follow them exactly.
 
 ## Recovery walkthrough
 
