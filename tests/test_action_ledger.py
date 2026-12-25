@@ -1,21 +1,26 @@
 from __future__ import annotations
 
+import json
+import os
 from collections.abc import Iterator
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from continuum.actions import (
     ActionLedger,
+    ActionOutcome,
     LedgerError,
     arguments_hash,
     idempotency_key,
 )
+from continuum.actions.authority import record_authority_consumed
 from continuum.events import EventType
 from continuum.models import Action, ActionStatus, Run, UnknownSideEffect
 from continuum.security.hashing import canonical_sanitize, stable_hash
-from continuum.storage import SQLiteStorage
+from continuum.storage import ConcurrentWriteError, SQLiteStorage
 
 
 @pytest.fixture
@@ -1801,3 +1806,336 @@ def test_fold_action_events_never_demotes_completed_action() -> None:
     )
     folded_compensated = fold_action_events(events)
     assert folded_compensated["inv-1"].status is ActionStatus.COMPENSATED
+
+
+def _write_budget_cap(action_type: str, max_attempts: int) -> None:
+    budget_path = Path(os.environ["CONTINUUM_BUDGETS_PATH"])
+    budget_path.parent.mkdir(parents=True, exist_ok=True)
+    budget_path.write_text(
+        json.dumps({"action_types": {action_type: {"max_attempts": max_attempts}}}),
+        encoding="utf-8",
+    )
+
+
+def test_claim_refuses_fresh_key_when_authorization_budget_exhausted(
+    ledger: ActionLedger,
+) -> None:
+    _write_budget_cap("payment.charge", 1)
+    first = ledger.claim("payment.charge", {"invoice": "INV-1"}, key="key-1")
+    ledger.fail(first.key, "transient failure")
+
+    with pytest.raises(LedgerError, match="budget exhausted"):
+        ledger.claim("payment.charge", {"invoice": "INV-1"}, key="key-2")
+
+
+def test_claim_refuses_failed_retry_when_authorization_budget_exhausted(
+    ledger: ActionLedger,
+) -> None:
+    _write_budget_cap("payment.charge", 1)
+    first = ledger.claim("payment.charge", {"invoice": "INV-2"})
+    ledger.fail(first.key, "card declined")
+
+    with pytest.raises(LedgerError, match="budget exhausted"):
+        ledger.claim("payment.charge", {"invoice": "INV-2"})
+
+
+def test_claim_refuses_compensated_retry_when_authorization_budget_exhausted(
+    ledger: ActionLedger,
+) -> None:
+    _write_budget_cap("payment.charge", 1)
+    first = ledger.claim("payment.charge", {"invoice": "INV-3"})
+    ledger.complete(first.key, external_id="tx-3")
+    ledger.compensate(first.key, note="refunded")
+
+    with pytest.raises(LedgerError, match="budget exhausted"):
+        ledger.claim("payment.charge", {"invoice": "INV-3"})
+
+
+def test_claim_unscoped_collides_with_foreign_started_claim(store: SQLiteStorage) -> None:
+    store.create_run(Run(run_id="run_2", goal="g2"))
+    store.append_event("run_2", EventType.RUN_STARTED, {"goal": "g2"})
+    owner_a = ActionLedger(store, "run_1")
+    owner_b = ActionLedger(store, "run_2")
+
+    owner_a.claim("email.send", {"to": "alice@example.com"}, scoped_to_run=False)
+    with pytest.raises(UnknownSideEffect, match="another run"):
+        owner_b.claim("email.send", {"to": "alice@example.com"}, scoped_to_run=False)
+
+
+def test_handle_claim_conflict_defers_to_foreign_completed_winner(
+    store: SQLiteStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.create_run(Run(run_id="run_2", goal="g2"))
+    store.append_event("run_2", EventType.RUN_STARTED, {"goal": "g2"})
+    owner_a = ActionLedger(store, "run_1")
+    owner_b = ActionLedger(store, "run_2")
+
+    def _race_record(*_args: Any, **_kwargs: Any) -> Any:
+        first = owner_a.claim("email.send", {"to": "bob@example.com"}, scoped_to_run=False)
+        owner_a.complete(first.key, external_id="msg-1")
+        raise ConcurrentWriteError("stale head")
+
+    monkeypatch.setattr(owner_b, "_record", _race_record)
+    outcome = owner_b.claim("email.send", {"to": "bob@example.com"}, scoped_to_run=False)
+    assert outcome.fresh is False
+    assert outcome.action.status is ActionStatus.COMPLETED
+    assert outcome.action.external_id == "msg-1"
+    persisted = ActionLedger(store, "run_1").get(outcome.key)
+    assert persisted is not None
+    assert persisted.status is ActionStatus.COMPLETED
+    assert persisted.external_id == "msg-1"
+
+
+def test_handle_claim_conflict_raises_on_foreign_started_winner(
+    store: SQLiteStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.create_run(Run(run_id="run_2", goal="g2"))
+    store.append_event("run_2", EventType.RUN_STARTED, {"goal": "g2"})
+    owner_a = ActionLedger(store, "run_1")
+    owner_b = ActionLedger(store, "run_2")
+
+    def _race_record(*_args: Any, **_kwargs: Any) -> Any:
+        owner_a.claim("email.send", {"to": "carol@example.com"}, scoped_to_run=False)
+        raise ConcurrentWriteError("stale head")
+
+    monkeypatch.setattr(owner_b, "_record", _race_record)
+    with pytest.raises(UnknownSideEffect, match="another run"):
+        owner_b.claim("email.send", {"to": "carol@example.com"}, scoped_to_run=False)
+    winner_key = idempotency_key("email.send", {"to": "carol@example.com"}, scope=None)
+    persisted = ActionLedger(store, "run_1").get(winner_key)
+    assert persisted is not None
+    assert persisted.status is ActionStatus.STARTED
+
+
+def test_handle_claim_conflict_defers_to_local_completed_winner(
+    store: SQLiteStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner_a = ActionLedger(store, "run_1", holder_id="A")
+    owner_b = ActionLedger(store, "run_1", holder_id="B")
+
+    def _race_record(*_args: Any, **_kwargs: Any) -> Any:
+        first = owner_a.claim("github.create_issue", {"title": "local-completed"})
+        owner_a.complete(first.key, external_id="gh-77")
+        raise ConcurrentWriteError("stale head")
+
+    monkeypatch.setattr(owner_b, "_record", _race_record)
+    outcome = owner_b.claim("github.create_issue", {"title": "local-completed"})
+    assert outcome.fresh is False
+    assert outcome.action.status is ActionStatus.COMPLETED
+    assert outcome.action.external_id == "gh-77"
+    persisted = ActionLedger(store, "run_1").get(outcome.key)
+    assert persisted is not None
+    assert persisted.status is ActionStatus.COMPLETED
+    assert persisted.external_id == "gh-77"
+
+
+def test_handle_claim_conflict_defers_for_explicit_key_winner(
+    store: SQLiteStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner_a = ActionLedger(store, "run_1", holder_id="A")
+    owner_b = ActionLedger(store, "run_1", holder_id="B")
+    explicit_key = "issue:explicit-completed"
+    winner_key = idempotency_key(
+        "github.create_issue",
+        {"title": "explicit-completed"},
+        scope="run_1",
+        key=explicit_key,
+    )
+
+    def _race_record(*_args: Any, **_kwargs: Any) -> Any:
+        first = owner_a.claim(
+            "github.create_issue",
+            {"title": "explicit-completed"},
+            key=explicit_key,
+        )
+        owner_a.complete(first.key, external_id="gh-explicit")
+        raise ConcurrentWriteError("stale head")
+
+    monkeypatch.setattr(owner_b, "_record", _race_record)
+    outcome = owner_b.claim(
+        "github.create_issue",
+        {"title": "explicit-completed"},
+        key=explicit_key,
+    )
+    assert outcome.fresh is False
+    assert outcome.key == winner_key
+    assert outcome.action.status is ActionStatus.COMPLETED
+    assert outcome.action.external_id == "gh-explicit"
+    persisted = ActionLedger(store, "run_1").get(winner_key)
+    assert persisted is not None
+    assert persisted.status is ActionStatus.COMPLETED
+    assert persisted.external_id == "gh-explicit"
+
+
+def test_handle_claim_conflict_uses_on_unknown_resolver_when_winner_started(
+    store: SQLiteStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner_a = ActionLedger(store, "run_1", holder_id="A")
+    owner_b = ActionLedger(store, "run_1", holder_id="B")
+    real_record = owner_b._record
+    raced = {"done": False}
+
+    def _race_then_record(*args: Any, **kwargs: Any) -> Any:
+        if not raced["done"]:
+            raced["done"] = True
+            owner_a.claim("github.create_issue", {"title": "local-started"})
+            raise ConcurrentWriteError("stale head")
+        return real_record(*args, **kwargs)
+
+    monkeypatch.setattr(owner_b, "_record", _race_then_record)
+
+    def _resolve(winning: Action) -> ActionOutcome:
+        settled = winning.model_copy(update={"status": ActionStatus.COMPLETED, "external_id": "ok"})
+        key = idempotency_key("github.create_issue", {"title": "local-started"}, scope="run_1")
+        return ActionOutcome(key=key, action=settled, fresh=False)
+
+    outcome = owner_b.claim("github.create_issue", {"title": "local-started"}, on_unknown=_resolve)
+    assert outcome.fresh is False
+    assert outcome.action.status is ActionStatus.COMPLETED
+    assert outcome.action.external_id == "ok"
+    persisted = ActionLedger(store, "run_1").get(outcome.key)
+    assert persisted is not None
+    assert persisted.status is ActionStatus.COMPLETED
+    assert persisted.external_id == "ok"
+
+
+def test_handle_claim_conflict_marks_unknown_when_winner_started_without_resolver(
+    store: SQLiteStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner_a = ActionLedger(store, "run_1", holder_id="A")
+    owner_b = ActionLedger(store, "run_1", holder_id="B")
+    real_record = owner_b._record
+    raced = {"done": False}
+
+    def _race_then_record(*args: Any, **kwargs: Any) -> Any:
+        if not raced["done"]:
+            raced["done"] = True
+            owner_a.claim("github.create_issue", {"title": "local-unknown"})
+            raise ConcurrentWriteError("stale head")
+        return real_record(*args, **kwargs)
+
+    monkeypatch.setattr(owner_b, "_record", _race_then_record)
+    with pytest.raises(UnknownSideEffect, match="interrupted"):
+        owner_b.claim("github.create_issue", {"title": "local-unknown"})
+    winner_key = idempotency_key("github.create_issue", {"title": "local-unknown"}, scope="run_1")
+    persisted = ActionLedger(store, "run_1").get(winner_key)
+    assert persisted is not None
+    assert persisted.status is ActionStatus.UNKNOWN
+    assert persisted.side_effect_uncertain is True
+
+
+def test_claim_conflict_retries_compensated_and_failed_until_resolved(
+    store: SQLiteStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner_a = ActionLedger(store, "run_1", holder_id="A")
+    owner_b = ActionLedger(store, "run_1", holder_id="B")
+
+    comp = owner_a.claim("github.create_issue", {"title": "comp-race"})
+    owner_a.complete(comp.key, external_id="gh-1")
+    owner_a.compensate(comp.key, note="reverted")
+
+    real_record = owner_b._record
+    raced_comp = {"done": False}
+
+    def _race_comp(*args: Any, **kwargs: Any) -> Any:
+        if not raced_comp["done"]:
+            raced_comp["done"] = True
+            store.append_event("run_1", EventType.PERCEPTION_OBSERVED, {"content_hash": "h1"})
+            raise ConcurrentWriteError("stale head")
+        return real_record(*args, **kwargs)
+
+    monkeypatch.setattr(owner_b, "_record", _race_comp)
+    comp_outcome = owner_b.claim("github.create_issue", {"title": "comp-race"})
+    assert comp_outcome.fresh is True
+    persisted_comp = ActionLedger(store, "run_1").get(comp_outcome.key)
+    assert persisted_comp is not None
+    assert persisted_comp.status is ActionStatus.STARTED
+
+    fail = owner_a.claim("github.create_issue", {"title": "fail-race"})
+    owner_a.fail(fail.key, "network error")
+    raced_fail = {"done": False}
+
+    def _race_fail(*args: Any, **kwargs: Any) -> Any:
+        if not raced_fail["done"]:
+            raced_fail["done"] = True
+            store.append_event("run_1", EventType.PERCEPTION_OBSERVED, {"content_hash": "h2"})
+            raise ConcurrentWriteError("stale head")
+        return real_record(*args, **kwargs)
+
+    monkeypatch.setattr(owner_b, "_record", _race_fail)
+    fail_outcome = owner_b.claim("github.create_issue", {"title": "fail-race"})
+    assert fail_outcome.fresh is True
+    persisted_fail = ActionLedger(store, "run_1").get(fail_outcome.key)
+    assert persisted_fail is not None
+    assert persisted_fail.status is ActionStatus.STARTED
+
+
+def test_claim_conflict_defers_when_compensated_or_failed_winner_completes(
+    store: SQLiteStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner_a = ActionLedger(store, "run_1", holder_id="A")
+    owner_b = ActionLedger(store, "run_1", holder_id="B")
+
+    comp = owner_a.claim("github.create_issue", {"title": "comp-win"})
+    owner_a.complete(comp.key, external_id="gh-c1")
+    owner_a.compensate(comp.key, note="reverted")
+
+    def _win_comp(*_args: Any, **_kwargs: Any) -> Any:
+        reclaimed = owner_a.claim("github.create_issue", {"title": "comp-win"})
+        owner_a.complete(reclaimed.key, external_id="gh-c2")
+        raise ConcurrentWriteError("stale head")
+
+    monkeypatch.setattr(owner_b, "_record", _win_comp)
+    comp_outcome = owner_b.claim("github.create_issue", {"title": "comp-win"})
+    assert comp_outcome.fresh is False
+    assert comp_outcome.action.status is ActionStatus.COMPLETED
+    assert comp_outcome.action.external_id == "gh-c2"
+    persisted_comp = ActionLedger(store, "run_1").get(comp_outcome.key)
+    assert persisted_comp is not None
+    assert persisted_comp.status is ActionStatus.COMPLETED
+    assert persisted_comp.external_id == "gh-c2"
+
+    fail = owner_a.claim("github.create_issue", {"title": "fail-win"})
+    owner_a.fail(fail.key, "network error")
+
+    def _win_fail(*_args: Any, **_kwargs: Any) -> Any:
+        reclaimed = owner_a.claim("github.create_issue", {"title": "fail-win"})
+        owner_a.complete(reclaimed.key, external_id="gh-f2")
+        raise ConcurrentWriteError("stale head")
+
+    monkeypatch.setattr(owner_b, "_record", _win_fail)
+    fail_outcome = owner_b.claim("github.create_issue", {"title": "fail-win"})
+    assert fail_outcome.fresh is False
+    assert fail_outcome.action.status is ActionStatus.COMPLETED
+    assert fail_outcome.action.external_id == "gh-f2"
+    persisted_fail = ActionLedger(store, "run_1").get(fail_outcome.key)
+    assert persisted_fail is not None
+    assert persisted_fail.status is ActionStatus.COMPLETED
+    assert persisted_fail.external_id == "gh-f2"
+
+
+def test_claim_refuses_consumed_nested_authority_from_event_history(
+    store: SQLiteStorage, ledger: ActionLedger
+) -> None:
+    authority = "grant-9"
+    record_authority_consumed(store, "run_1", authority, via_action_id="act-prior")
+    with pytest.raises(LedgerError, match=f"Authority '{authority}' consumed"):
+        ledger.claim("payment.charge", {"payment": {"auth_token": authority}})
+
+    denied = [e for e in store.read_all_events("run_1") if e.type is EventType.GRANT_DENIED]
+    assert len(denied) == 1
+    assert denied[0].payload["authority_id"] == authority
+
+
+def test_claim_refuses_disagreeing_or_malformed_origin_digest(ledger: ActionLedger) -> None:
+    valid_hex = "a" * 64
+    other_hex = "b" * 64
+    with pytest.raises(LedgerError, match="disagree"):
+        ledger.claim(
+            "github.create_issue",
+            ISSUE,
+            origin_digest=valid_hex,
+            origin_observation_digest=other_hex,
+        )
+    with pytest.raises(LedgerError, match="64 lowercase hex"):
+        ledger.claim("github.create_issue", ISSUE, origin_digest="not-hex")
