@@ -42,12 +42,10 @@ from continuum.serve.conformance import (
 from continuum.serve.server import SidecarHTTP
 from continuum.storage import SQLiteStorage
 
-_PORT_COUNTER = {"port": 9600}
-
-
-def _next_port() -> int:
-    _PORT_COUNTER["port"] += 1
-    return _PORT_COUNTER["port"]
+# Live-server tests below pass port=0 to SidecarHTTP, so the OS assigns a
+# free ephemeral port at bind time and http.port reports it. The previous
+# per-worker arithmetic offset (9600 + worker_id * 1000) overflowed the
+# valid port range on high-core machines: gw56 already gave 65600.
 
 
 def test_openapi_spec_structure() -> None:
@@ -81,8 +79,7 @@ def test_sidecar_serves_openapi_and_healthz(tmp_path: Path) -> None:
     db = str(tmp_path / "openapi_test.db")
     storage = SQLiteStorage(db)
     sidecar = SidecarServer(storage=storage)
-    port = _next_port()
-    http = SidecarHTTP(sidecar, port=port, bind="127.0.0.1")
+    http = SidecarHTTP(sidecar, port=0, bind="127.0.0.1")
     http.start_background()
 
     try:
@@ -109,12 +106,32 @@ def test_sidecar_serves_openapi_and_healthz(tmp_path: Path) -> None:
         http.shutdown()
 
 
+def test_sidecar_binds_valid_port_on_high_xdist_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A gw56+ worker must still bind: port=0 lets the OS pick the port.
+
+    The old per-worker offset gave gw56 port 65600, above the 65535
+    maximum, so start_background() failed to bind on high-core machines.
+    """
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw999")
+    storage = SQLiteStorage(str(tmp_path / "high_worker.db"))
+    sidecar = SidecarServer(storage=storage)
+    http = SidecarHTTP(sidecar, port=0, bind="127.0.0.1")
+    http.start_background()
+    try:
+        assert 1 <= http.port <= 65535
+        status, _body, _headers = _http_call(f"http://127.0.0.1:{http.port}/healthz")
+        assert status == 200
+    finally:
+        http.shutdown()
+
+
 def test_wire_conformance_unauthenticated_server(tmp_path: Path) -> None:
     db = str(tmp_path / "conf_unauth.db")
     storage = SQLiteStorage(db)
     sidecar = SidecarServer(storage=storage)
-    port = _next_port()
-    http = SidecarHTTP(sidecar, port=port, bind="127.0.0.1")
+    http = SidecarHTTP(sidecar, port=0, bind="127.0.0.1")
     http.start_background()
 
     try:
@@ -136,8 +153,7 @@ def test_wire_conformance_authenticated_server(tmp_path: Path) -> None:
         confirm_token="test-confirm-token",
     )
     sidecar = SidecarServer(storage=storage, auth=auth)
-    port = _next_port()
-    http = SidecarHTTP(sidecar, port=port, bind="127.0.0.1")
+    http = SidecarHTTP(sidecar, port=0, bind="127.0.0.1")
     http.start_background()
 
     try:
@@ -162,8 +178,7 @@ def test_cli_conformance_command(tmp_path: Path) -> None:
         confirm_token="confirm-tok",
     )
     sidecar = SidecarServer(storage=storage, auth=auth)
-    port = _next_port()
-    http = SidecarHTTP(sidecar, port=port, bind="127.0.0.1")
+    http = SidecarHTTP(sidecar, port=0, bind="127.0.0.1")
     http.start_background()
 
     try:
@@ -354,8 +369,7 @@ def test_wire_conformance_fails_a_server_that_omits_required_response_fields(
     db = str(tmp_path / "conf_drift_response.db")
     storage = SQLiteStorage(db)
     sidecar = SidecarServer(storage=storage)
-    port = _next_port()
-    http = SidecarHTTP(sidecar, port=port, bind="127.0.0.1")
+    http = SidecarHTTP(sidecar, port=0, bind="127.0.0.1")
     http.start_background()
 
     try:
@@ -403,8 +417,7 @@ def test_wire_conformance_fails_a_server_that_demands_undocumented_parameters(
     db = str(tmp_path / "conf_drift_request.db")
     storage = SQLiteStorage(db)
     sidecar = SidecarServer(storage=storage)
-    port = _next_port()
-    http = SidecarHTTP(sidecar, port=port, bind="127.0.0.1")
+    http = SidecarHTTP(sidecar, port=0, bind="127.0.0.1")
     http.start_background()
 
     try:
@@ -750,7 +763,10 @@ def test_response_schema_conformance_exception_arm(monkeypatch: pytest.MonkeyPat
     report = run_wire_conformance("http://canned")
     target = next(r for r in report.results if r.name == "response_schema_conformance")
     assert target.passed is False
-    assert "argument of type 'int' is not iterable" in target.detail
+    # Python 3.14 reworded the TypeError ("is not a container or iterable").
+    assert "argument of type 'int' is not iterable" in target.detail or (
+        "argument of type 'int' is not a container or iterable" in target.detail
+    )
 
     # 2. Driven by a response schema lookup exception
     monkeypatch.setattr(conformance_module, "_http_call", _canned_wire_call())

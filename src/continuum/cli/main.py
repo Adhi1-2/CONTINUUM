@@ -60,6 +60,7 @@ from continuum.gate import (
     GateConfigError,
     collect_consumed_authorities,
     load_gate_config,
+    load_second_model_config,
 )
 from continuum.gate import (
     decide as gate_decide,
@@ -256,9 +257,9 @@ def _liveness_advisory(
 def _liveness_text(advisory: dict[str, Any]) -> str:
     """Render advisory as human text, never affects exit code."""
     try:
-        from continuum.recovery.health import advisory_text
+        from continuum.recovery.render import render_liveness_advisory
 
-        return advisory_text(advisory)
+        return render_liveness_advisory(advisory, style="cli")
     except Exception:
         breached = advisory.get("breached")
         silence = advisory.get("silence_seconds")
@@ -424,8 +425,6 @@ def cmd_record_plan(args: argparse.Namespace, storage: Storage, out: Any, err: A
             data = json.loads(text)
             if isinstance(data, dict) and "units" in data:
                 raw_units = data["units"]
-                if not plan_id and isinstance(data.get("plan_id"), str):
-                    plan_id = data["plan_id"]
             elif isinstance(data, list):
                 raw_units = data
             else:
@@ -839,7 +838,22 @@ def cmd_provenance(args: argparse.Namespace, storage: Storage, out: Any, err: An
     if getattr(args, "dot", False):
         from continuum.provenance.graph import to_dot
 
-        dot = to_dot(graph)
+        # DOT paging follows the same display-only bounds as the text
+        # listing (issue #597): refuse limit < 1 / offset < 0 the same way,
+        # and let to_dot slice the page in sequence order.
+        page = _page_bounds(
+            len(graph.nodes),
+            getattr(args, "limit", None),
+            getattr(args, "offset", None) or 0,
+            err,
+        )
+        if page is None:
+            return ExitCode.ERROR
+        dot = to_dot(
+            graph,
+            limit=getattr(args, "limit", None),
+            offset=getattr(args, "offset", None) or 0,
+        )
         if getattr(args, "json", False):
             _emit({"run_id": args.run_id, "dot": dot}, "", as_json=True, stream=out)
         else:
@@ -963,11 +977,51 @@ def cmd_impact(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
 
 
 def cmd_diff(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
-    """Show the semantic diff between two stored state versions of one run.
+    """Show the semantic diff between two state versions or checkpoints (issue #2169).
 
-    Read-only: both versions are read as stored, never re-projected, so the diff
-    reports what was actually persisted at each point.
+    Read-only: state versions are read as stored, and ``--checkpoint`` compares
+    two checkpoints (or one checkpoint against the live run state) along with a
+    read-only rewind impact assessment.
     """
+    checkpoints = getattr(args, "checkpoints", None)
+    if checkpoints:
+        from continuum.checkpoint.diff import compare_checkpoints, render_checkpoint_diff
+        from continuum.checkpoint.rewind import RewindError
+
+        if len(checkpoints) > 2:
+            raise ValueError("--checkpoint accepts at most two checkpoints (from [to])")
+        run_id = args.run_id
+        if not run_id:
+            try:
+                cp = storage.get_checkpoint(checkpoints[0])
+                run_id = cp.run_id
+            except CheckpointNotFound as exc:
+                active = storage.get_active_run()
+                if active is None:
+                    raise ValueError(
+                        "run_id is required when checkpoint is not a full checkpoint_id and no active run exists"
+                    ) from exc
+                run_id = active.run_id
+        from_cp = checkpoints[0]
+        to_cp = checkpoints[1] if len(checkpoints) == 2 else None
+        try:
+            cp_diff = compare_checkpoints(storage, run_id, from_cp, to_cp)
+        except RewindError as exc:
+            print(f"error: {exc}", file=err)
+            return ExitCode.NOT_FOUND
+        _emit(
+            cp_diff.to_dict(),
+            render_checkpoint_diff(cp_diff),
+            as_json=args.json,
+            stream=out,
+            palette=getattr(args, "_palette", None),
+        )
+        return ExitCode.OK
+
+    if not args.run_id:
+        raise ValueError("run_id is required when comparing state versions")
+    if args.from_version is None or args.to_version is None:
+        raise ValueError("specify from_version and to_version, or pass --checkpoint <id1> [<id2>]")
     before = storage.get_version(args.run_id, args.from_version)
     after = storage.get_version(args.run_id, args.to_version)
     diff = diff_states(before, after)
@@ -982,36 +1036,10 @@ def cmd_diff(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
 
 
 def _human_steps(decision: Any, run_id: str) -> list[str]:
-    """Executable next steps for this decision, derived from live config.
+    """Executable next steps for this decision, derived from live config."""
+    from continuum.recovery.render import human_steps_for_decision
 
-    Read-only: the reconciler registry and gate config are inspected, never
-    executed. Absent files simply mean fewer shortcuts to suggest. A
-    malformed registry is not: it is an operator mistake that should reach
-    `main`'s `ValueError` handler rather than degrade to an empty registry
-    with no signal something is wrong (issue #1062).
-    """
-    from continuum.gate import DEFAULT_GATE_CONFIG_PATH
-    from continuum.reconcilers import (
-        DEFAULT_RECONCILERS_PATH,
-        ReconcilerConfigError,
-        load_reconcilers,
-    )
-    from continuum.recovery.guidance import human_steps_for
-
-    try:
-        probes = load_reconcilers(Path(DEFAULT_RECONCILERS_PATH))
-        probed: list[str] = list(probes)
-    except ReconcilerConfigError:
-        raise
-    except Exception:
-        probed = []
-    gate_configured = Path(DEFAULT_GATE_CONFIG_PATH).exists()
-    return human_steps_for(
-        decision,
-        run_id=run_id,
-        probed_types=probed,
-        gate_configured=gate_configured,
-    )
+    return human_steps_for_decision(decision, run_id, strict_config=True)
 
 
 def _constraint_pins_block(decision: Any) -> dict[str, Any]:
@@ -1040,19 +1068,10 @@ def _constraint_pins_text(block: dict[str, Any]) -> str | None:
     Uses the [!!] marker so the TTY colouriser can highlight it, while
     piped output stays byte-identical modulo colour codes.
     """
-    flagged = block.get("flagged", [])
-    pins = block.get("pins", {})
-    if not flagged:
-        return None
-    lines = ["CONSTRAINT PINS: flagged pins require attention"]
-    for pin_id in sorted(flagged):
-        info = pins.get(pin_id, {}) if isinstance(pins, dict) else {}
-        status = info.get("status", "unknown")
-        prefix = info.get("sha256_prefix", "????????")
-        flag = info.get("flag")
-        suffix = f" -- {flag}" if flag else ""
-        lines.append(f"  [!!] {pin_id}:{prefix} {status}{suffix}")
-    return "\n".join(lines)
+    from continuum.recovery.render import render_constraint_pins
+
+    rendered = render_constraint_pins(block, style="cli")
+    return rendered or None
 
 
 def _precondition_refusal_text(rationale: dict[str, Any], run_id: str) -> str:
@@ -1254,11 +1273,14 @@ def cmd_watch(args: argparse.Namespace, storage: Storage, out: Any, err: Any) ->
         "breached": breached,
         "liveness": advisory,
     }
-    text = (
-        _liveness_text(advisory)
-        if breached
-        else f"Liveness ok for {run_id}: {advisory.get('silence_seconds')}"
-    )
+    if breached:
+        text = _liveness_text(advisory)
+    else:
+        silence = advisory.get("silence_seconds")
+        if silence is None:
+            text = f"Liveness ok for {run_id}: no events yet, no silence to evaluate."
+        else:
+            text = f"Liveness ok for {run_id}: {silence:.1f}s"
     if breached and on_breach == "webhook" and webhook_url:
         from continuum.recovery.notify import post_webhook
 
@@ -3151,8 +3173,13 @@ def cmd_briefing(args: argparse.Namespace, storage: Storage, out: Any, err: Any)
         and getattr(args, "hook_event_name", "SessionStart") == "SessionStart"
         and not resume_path.exists()
     ):
-        # Silent when no interrupted run, as required for token floor.
-        return ExitCode.OK
+        try:
+            interactive = sys.stdin.isatty()
+        except Exception:
+            interactive = False
+        if not interactive:
+            # Silent when no interrupted run, as required for token floor.
+            return ExitCode.OK
 
     # The file was written on the last checkpoint. Read it once and validate
     # the run it names before anything is surfaced: a stale file must not
@@ -4611,6 +4638,7 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
     config_path = Path(args.config) if args.config else Path(DEFAULT_GATE_CONFIG_PATH)
     try:
         config = load_gate_config(config_path)
+        second_model = load_second_model_config(config_path)
     except GateConfigError as exc:
         print(f"gate: {exc}; denying until it is fixed", file=err)
         return 2
@@ -4640,6 +4668,8 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
     history = storage.read_all_events(run_id) if run_id is not None else []
     actions_by_key = fold_action_events(history)
     consumed = collect_consumed_authorities(history)
+    raw_reasoning = raw.get("reasoning") or raw.get("primary_reasoning")
+    primary_reasoning = str(raw_reasoning) if raw_reasoning is not None else None
     decision = gate_decide(
         config,
         tool_name,
@@ -4647,11 +4677,30 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
         run_id=run_id or "",
         actions_by_key=actions_by_key,
         consumed_authorities=consumed,
+        second_model=second_model,
+        primary_reasoning=primary_reasoning,
     )
+    consensus_payload = decision.consensus.to_dict() if decision.consensus is not None else None
     if decision.allow:
+        text_msg = f"[ok] allow: {decision.reason}"
+        if decision.consensus is not None:
+            text_msg += (
+                f" [consensus: {decision.consensus.status}"
+                + (
+                    f" fallback={decision.consensus.fallback_applied}"
+                    if decision.consensus.fallback_applied
+                    else ""
+                )
+                + f" conf={decision.consensus.confidence:.2f}]"
+            )
         _emit(
-            {"allow": True, "reason": decision.reason, "tool": tool_name},
-            f"[ok] allow: {decision.reason}",
+            {
+                "allow": True,
+                "reason": decision.reason,
+                "tool": tool_name,
+                **({"consensus": consensus_payload} if consensus_payload is not None else {}),
+            },
+            text_msg,
             as_json=args.json,
             stream=out,
             palette=getattr(args, "_palette", None),
@@ -4661,7 +4710,12 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
     # the actionable reason must live there; stdout keeps the machine view.
     print(f"[!!] deny: {decision.reason}", file=err)
     _emit(
-        {"allow": False, "reason": decision.reason, "tool": tool_name},
+        {
+            "allow": False,
+            "reason": decision.reason,
+            "tool": tool_name,
+            **({"consensus": consensus_payload} if consensus_payload is not None else {}),
+        },
         "",
         as_json=args.json,
         stream=out,
@@ -5135,10 +5189,59 @@ def cmd_contract(args: argparse.Namespace, storage: Storage, out: Any, err: Any)
 
 
 def cmd_replay(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
-    """Re-derive state from events and confirm it matches the stored version."""
+    """Re-derive state from events or simulate a recovery repair plan (--plan/--from-resume)."""
+    run_id = getattr(args, "run_id", None) or getattr(args, "run_id_flag", None)
+    plan_arg = getattr(args, "plan", None)
+    from_resume = bool(getattr(args, "from_resume", False))
+
+    if plan_arg and from_resume:
+        print("error: pass either --plan or --from-resume, not both", file=err)
+        return ExitCode.ERROR
+
+    if not run_id:
+        if from_resume or plan_arg:
+            active = storage.get_active_run()
+            if active is not None:
+                run_id = active.run_id
+        if not run_id:
+            print("error: replay requires a run_id (positional or --run-id)", file=err)
+            return ExitCode.ERROR
+
     # Check existence first: otherwise a typo'd name reports "never recorded
     # RUN_STARTED", which diagnoses the wrong problem entirely.
-    storage.get_run(args.run_id)
+    storage.get_run(run_id)
+
+    if plan_arg or from_resume:
+        from continuum.recovery.simulate import load_repair_plan, simulate_recovery
+
+        if plan_arg:
+            try:
+                loaded_plan, overrides = load_repair_plan(Path(plan_arg))
+            except (FileNotFoundError, ValueError) as exc:
+                print(f"error: {exc}", file=err)
+                return ExitCode.ERROR
+        else:
+            loaded_plan, overrides = None, {}
+
+        outcome = simulate_recovery(
+            storage,
+            run_id,
+            plan=loaded_plan,
+            plan_overrides=overrides,
+            current_environment=_environment(args, run_id),
+            expected_model=getattr(args, "model", None),
+            strict_unknown=not getattr(args, "tolerate_unknown", False),
+        )
+        _emit(
+            outcome.to_dict(),
+            outcome.render(),
+            as_json=args.json,
+            stream=out,
+            palette=getattr(args, "_palette", None),
+        )
+        return ExitCode.OK if outcome.would_resume else exit_code_for(outcome.post_mode)
+
+    args.run_id = run_id
     # The window covers the run's full history, archived prefix included, so a
     # compacted run windows the same as one that was never compacted (issue
     # #1172). Compaction archives RUN_STARTED, and reading only the live tail
@@ -5319,8 +5422,10 @@ def cmd_export_evidence(args: argparse.Namespace, storage: Storage, out: Any, er
     """Export a run's evidence as content-addressed JSON lines (issue #395).
 
     Pure read, zero new dependencies. Each line is a primitive with
-    content_hash and prev_hash so a receiver can detect truncation or
-    tampering by recomputing the chain exactly as verify() does.
+    content_hash and prev_hash so a receiver can detect tampering by
+    recomputing the chain exactly as verify() does. (Truncation of the
+    tail is not detectable from the primitives alone; use export_bundle
+    and verify_bundle for that.)
     """
     from continuum.interchange.evidence import export_evidence
 
@@ -5889,7 +5994,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     prov_parser = with_run(add("provenance", cmd_provenance, "Show provenance DAG. Read-only."))
     prov_parser.add_argument(
-        "--dot", action="store_true", help="emit Graphviz DOT with per-node Origin color"
+        "--dot",
+        action="store_true",
+        help="emit Graphviz DOT with per-node Origin color; --limit/--offset page the nodes",
     )
     prov_parser.add_argument(
         "--limit",
@@ -5918,9 +6025,30 @@ def build_parser() -> argparse.ArgumentParser:
     events.add_argument("--after", type=int, default=0, help="list events with sequence > N.")
     events.add_argument("--upto", type=int, default=None, help="list events with sequence <= N.")
 
-    diff = with_run(add("diff", cmd_diff, "Compare two state versions."))
-    diff.add_argument("from_version", type=int, help="state version to compare from.")
-    diff.add_argument("to_version", type=int, help="state version to compare to.")
+    diff = add("diff", cmd_diff, "Compare two state versions or checkpoints.")
+    diff.add_argument(
+        "run_id",
+        nargs="?",
+        default=None,
+        help="the run to operate on (optional with --checkpoint <full-id>).",
+    )
+    diff.add_argument(
+        "from_version", nargs="?", type=int, default=None, help="state version to compare from."
+    )
+    diff.add_argument(
+        "to_version", nargs="?", type=int, default=None, help="state version to compare to."
+    )
+    diff.add_argument(
+        "--checkpoint",
+        dest="checkpoints",
+        nargs="+",
+        metavar="CP",
+        default=None,
+        help=(
+            "compare checkpoint(s): pass <id1> <id2> to compare two checkpoints, "
+            "or <id1> alone to compare against the live run state."
+        ),
+    )
 
     validate = with_env(with_run(add("validate", cmd_validate, "Validate state. Read-only.")))
     validate.add_argument("--model", help="model that will run the resumed agent.")
@@ -6648,8 +6776,36 @@ def build_parser() -> argparse.ArgumentParser:
     with_run(add("actions", cmd_actions, "List external side effects."))
     with_env(with_run(add("show-contract", cmd_contract, "Print the recovery contract.")))
 
-    replay = with_run(add("replay", cmd_replay, "Re-derive state from events."))
+    replay = with_env(
+        add(
+            "replay",
+            cmd_replay,
+            "Re-derive state from events, or simulate a recovery repair plan.",
+        )
+    )
+    replay.add_argument("run_id", nargs="?", default=None, help="target run identifier.")
+    replay.add_argument(
+        "--run-id",
+        dest="run_id_flag",
+        default=None,
+        help="target run identifier (alternative to positional run_id).",
+    )
     replay.add_argument("--upto", type=int, default=None, help="replay events with sequence <= N.")
+    replay.add_argument(
+        "--plan",
+        default=None,
+        help="simulate executing a repair plan JSON file in a read-only sandbox.",
+    )
+    replay.add_argument(
+        "--from-resume",
+        action="store_true",
+        help="simulate the repair plan produced by `resume` for this run.",
+    )
+    replay.add_argument(
+        "--tolerate-unknown",
+        action="store_true",
+        help="downgrade unknown side effects from human gate to WAIT during simulation.",
+    )
 
     with_run(
         add(
@@ -6979,7 +7135,12 @@ def main(
     if args.command == "briefing" and not getattr(args, "run_id", None):
         hook_name = getattr(args, "hook_event_name", "SessionStart")
         if hook_name == "SessionStart" and not Path(".continuum/resume.json").exists():
-            return ExitCode.OK
+            try:
+                interactive = sys.stdin.isatty()
+            except Exception:
+                interactive = False
+            if not interactive:
+                return ExitCode.OK
 
     try:
         storage = open_storage(args.db)
