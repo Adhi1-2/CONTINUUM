@@ -45,33 +45,43 @@ failing before a byte was forwarded.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import posixpath
+import re
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from continuum.events import EventType
 from continuum.gate import is_memory_key, is_memory_template, normalize_key_value
 from continuum.models import Origin
 
+logger = logging.getLogger(__name__)
+
 __all__ = [
     "DEFAULT_GATEWAY_CONFIG_PATH",
+    "DEFAULT_UPSTREAM_METHODS",
+    "MUTATING_METHODS",
     "GatewayConfigError",
     "Route",
     "Decision",
     "render_key",
     "load_gateway_config",
+    "load_gateway_audit_config",
     "load_gateway_tenant",
     "match_route",
     "GatewayServer",
 ]
 
 DEFAULT_GATEWAY_CONFIG_PATH = ".continuum/gateway.json"
+DEFAULT_UPSTREAM_METHODS = ("GET", "POST")
+MUTATING_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 
 
 class _BodyTooLarge(Exception):
@@ -160,6 +170,10 @@ class Route:
     #: or never had it -- a local service on plain HTTP, an internal address
     #: behind a TLS-terminating load balancer.
     scheme: str = "https"
+    path_template: str | None = None
+    upstream_url: str | None = None
+    allowed_methods: tuple[str, ...] | None = None
+    name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -173,23 +187,40 @@ class Decision:
 _ALLOWED_SCHEMES = ("http", "https")
 
 
-def _split_scheme(location: Path, entry: Mapping[str, Any]) -> tuple[str, str]:
-    """Read one entry's ``(host, scheme)``, accepting either spelling.
+def _static_prefix(path_template: str) -> str:
+    """Return the fixed path prefix ahead of any ``{param}`` placeholder."""
+    before = path_template.split("{", 1)[0].rstrip("/")
+    return before if before.startswith("/") else f"/{before}" if before else "/"
 
-    A registry written before schemes existed has a bare ``host`` and no
-    ``scheme``, and means https, which the module was built around. Both ways
-    of naming a plain-HTTP upstream are accepted because they read naturally to
-    different people: a ``scheme`` key beside the fields it belongs with, and a
-    ``http://`` prefix on the host, which is how the address is written
-    everywhere else it appears (a browser, ``curl``, an env var). An entry that
-    gives both has to agree with itself, or the file names two different
-    upstreams in one place and the operator cannot tell which one would run.
 
-    The host is stored bare either way: every consumer downstream -- the
-    collision check, ``match_route``, the connection's ``netloc`` -- splits or
-    compares ``host`` as a bare authority, and a scheme left on it would make
-    ``_normalize_host`` see ``http`` as the name.
-    """
+def _derive_key_template(action_type: str, path_template: str) -> str:
+    """Build a deterministic key template when an upstream omits ``key_template``."""
+    import string as _string
+
+    fields = [name for _, name, _, _ in _string.Formatter().parse(path_template) if name]
+    if not fields:
+        return f"{action_type}:{{_path}}"
+    return f"{action_type}:" + ":".join(f"{{{field}}}" for field in fields)
+
+
+def _split_scheme(location: Path, entry: Mapping[str, Any]) -> tuple[str, str, str | None]:
+    """Read one entry's ``(host, scheme, upstream_path)``, accepting host or upstream_url."""
+    upstream_url = entry.get("upstream_url")
+    upstream_path: str | None = None
+    if upstream_url is not None and "host" not in entry:
+        parsed = urlsplit(str(upstream_url))
+        found = (parsed.scheme or "https").strip().lower()
+        if found not in _ALLOWED_SCHEMES:
+            raise GatewayConfigError(
+                f"{location}: upstream_url {upstream_url!r} uses scheme {found!r}, "
+                f"which is not one of {list(_ALLOWED_SCHEMES)}"
+            )
+        if not parsed.netloc:
+            raise GatewayConfigError(
+                f"{location}: upstream_url {upstream_url!r} must include a host"
+            )
+        return parsed.netloc, found, (parsed.path or "/")
+
     host = str(entry["host"])
     declared = entry.get("scheme")
     if declared is not None:
@@ -198,13 +229,18 @@ def _split_scheme(location: Path, entry: Mapping[str, Any]) -> tuple[str, str]:
             raise GatewayConfigError(
                 f"{location}: upstream scheme {declared!r} is not one of {list(_ALLOWED_SCHEMES)}"
             )
+    if upstream_url is not None:
+        parsed = urlsplit(str(upstream_url))
+        upstream_path = parsed.path or None
+        if parsed.scheme and declared is None:
+            declared = parsed.scheme.strip().lower()
     # Only a ``scheme://`` prefix is read as one. ``urlsplit`` would read
     # ``a.com:8443`` as scheme ``a.com``, so a bare host that spells its port --
     # the ordinary way to name a non-default upstream -- would be refused as an
     # unknown scheme for naming a destination.
     prefix, sep, rest = host.partition("://")
     if not sep:
-        return host, declared if declared is not None else "https"
+        return host, declared if declared is not None else "https", upstream_path
     found = prefix.strip().lower()
     if found not in _ALLOWED_SCHEMES:
         raise GatewayConfigError(
@@ -218,7 +254,7 @@ def _split_scheme(location: Path, entry: Mapping[str, Any]) -> tuple[str, str]:
         )
     if not rest:
         raise GatewayConfigError(f"{location}: upstream host {host!r} names a scheme but no host")
-    return rest, found
+    return rest, found, upstream_path
 
 
 def load_gateway_config(path: Path) -> list[Route]:
@@ -239,7 +275,16 @@ def load_gateway_config(path: Path) -> list[Route]:
         raise GatewayConfigError(f"{location}: expected {{'upstreams': [...]}}")
     for entry in entries:
         try:
-            kt = str(entry["key_template"])
+            action_type_val = entry["action_type"] if "action_type" in entry else entry["name"]
+            action_type = str(action_type_val)
+            path_template_raw = entry.get("path_template")
+            path_template = str(path_template_raw) if path_template_raw is not None else None
+            if "key_template" in entry:
+                kt = str(entry["key_template"])
+            elif path_template is not None:
+                kt = _derive_key_template(action_type, path_template)
+            else:
+                raise KeyError("key_template")
             if is_memory_template(kt):
                 import string as _string
 
@@ -257,21 +302,56 @@ def load_gateway_config(path: Path) -> list[Route]:
                     raise GatewayConfigError(
                         f"{location}: upstream key template {kt!r} missing required placeholder(s): {', '.join(missing)}"
                     )
-            host, scheme = _split_scheme(location, entry)
+            host, scheme, upstream_path = _split_scheme(location, entry)
+            if "prefix" in entry:
+                prefix = str(entry["prefix"])
+            elif path_template is not None:
+                prefix = _static_prefix(path_template)
+            elif upstream_path is not None:
+                prefix = _static_prefix(upstream_path)
+            else:
+                prefix = "/"
+            raw_allowed = entry.get("allowed_methods")
+            allowed_methods: tuple[str, ...] | None = None
+            if raw_allowed is not None:
+                if not isinstance(raw_allowed, list) or not all(
+                    isinstance(m, str) and m.strip() for m in raw_allowed
+                ):
+                    raise GatewayConfigError(
+                        f"{location}: upstream 'allowed_methods' must be a list of HTTP methods"
+                    )
+                allowed_methods = tuple(m.strip().upper() for m in raw_allowed)
             routes.append(
                 Route(
                     host=host,
-                    methods=tuple(m.upper() for m in entry.get("methods", ("POST",))),
-                    prefix=str(entry.get("prefix", "/")),
-                    action_type=str(entry["action_type"]),
+                    methods=tuple(m.upper() for m in entry.get("methods", DEFAULT_UPSTREAM_METHODS)),
+                    prefix=prefix,
+                    action_type=action_type,
                     key_template=kt,
                     scheme=scheme,
+                    path_template=path_template,
+                    upstream_url=str(entry["upstream_url"])
+                    if entry.get("upstream_url") is not None
+                    else None,
+                    allowed_methods=allowed_methods,
+                    name=str(entry["name"]) if entry.get("name") is not None else None,
                 )
             )
         except KeyError as exc:
             raise GatewayConfigError(f"{location}: upstream missing required field {exc}") from exc
     _reject_colliding_routes(location, routes)
     return routes
+
+
+def load_gateway_audit_config(path: Path) -> bool:
+    """Return whether mutating request audit events should always land in the log."""
+    if not path.exists():
+        return False
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return False
+    return bool(raw.get("audit_events", False)) if isinstance(raw, dict) else False
 
 
 def _reject_colliding_routes(location: Path, routes: list[Route]) -> None:
@@ -287,8 +367,9 @@ def _reject_colliding_routes(location: Path, routes: list[Route]) -> None:
     seen: dict[tuple[str, str | None, str, str], str] = {}
     for route in routes:
         name, port = _normalize_host(route.host, route.scheme)
+        scope_path = route.path_template if route.path_template is not None else _normalize_path(route.prefix)
         for method in route.methods:
-            key = (name, port, _normalize_path(route.prefix), method)
+            key = (name, port, scope_path, method)
             earlier = seen.get(key)
             if earlier is not None:
                 raise GatewayConfigError(
@@ -465,6 +546,47 @@ def _path_under_prefix(path: str, prefix: str) -> bool:
     return requested.startswith(f"{normalized}/")
 
 
+def _extract_path_params(path_template: str | None, request_path: str) -> dict[str, str] | None:
+    """Match ``request_path`` against ``path_template`` and extract placeholder values."""
+    if path_template is None:
+        return {}
+    clean_path = _normalize_path(request_path)
+    parts = re.split(r"(\{[a-zA-Z_][a-zA-Z0-9_]*\})", path_template.rstrip("/") or "/")
+    regex_parts = ["^"]
+    for part in parts:
+        if part.startswith("{") and part.endswith("}"):
+            field = part[1:-1]
+            regex_parts.append(f"(?P<{field}>[^/]+)")
+        else:
+            regex_parts.append(re.escape(part))
+    regex_parts.append("$")
+    match = re.match("".join(regex_parts), clean_path)
+    if match is None:
+        return None
+    return {k: unquote(v) for k, v in match.groupdict().items()}
+
+
+def _resolve_upstream_path(
+    route: Route,
+    request_path: str,
+    path_params: Mapping[str, str],
+) -> str:
+    """Compute the upstream request path using ``route.upstream_url`` if configured."""
+    if not route.upstream_url:
+        return request_path
+    req_path_only, sep, query = request_path.partition("?")
+    parsed = urlsplit(route.upstream_url)
+    target_path = parsed.path or req_path_only
+    if "{" in target_path:
+        try:
+            target_path = target_path.format(**path_params)
+        except KeyError:
+            target_path = req_path_only
+    elif target_path == "/" and req_path_only not in ("", "/"):
+        target_path = req_path_only
+    return f"{target_path}{sep}{query}" if sep else target_path
+
+
 def match_route(
     routes: list[Route],
     *,
@@ -477,10 +599,12 @@ def match_route(
     bound_tenant: str | None = None,
     storage: Any | None = None,
     consumed_authorities: Any | None = None,
+    gate_config: Mapping[str, Any] | None = None,
+    authorizations: Mapping[str, Any] | None = None,
 ) -> Decision:
     """The gateway's verdict for one request, mirroring gate's table."""
     from continuum.actions.idempotency import idempotency_key
-    from continuum.gate import consumed_authority_reason, find_consumed_authority
+    from continuum.gate import authorize_method, consumed_authority_reason, find_consumed_authority
     from continuum.models import ActionStatus
 
     # Authority resurrection check (issue #289b): refuse if body carries a
@@ -535,13 +659,69 @@ def match_route(
     # express a resource family) are one scope and are all eligible here.
     best_prefix = len(_normalize_path(scoped[0].prefix))
     eligible = [r for r in scoped if len(_normalize_path(r.prefix)) == best_prefix]
-    route = next((r for r in eligible if method.upper() in r.methods), None)
-    if route is None:
+    matched_pairs: list[tuple[Route, dict[str, str]]] = []
+    for candidate in eligible:
+        if method.upper() not in candidate.methods:
+            continue
+        params = _extract_path_params(candidate.path_template, path)
+        if params is not None:
+            matched_pairs.append((candidate, params))
+    if not matched_pairs:
         allowed = sorted({m.lower() for r in eligible for m in r.methods})
         return Decision(
             False,
             f"host {host!r} is registered but {method} is not among its allowed methods {allowed}",
         )
+    route, path_params = matched_pairs[0]
+
+    # Per-method gate authorization (issue #2174): default GET-only unless
+    # mutating methods are explicitly opted in via allowed_methods or gate config.
+    if route.allowed_methods is not None and method.upper() not in route.allowed_methods:
+        return Decision(
+            False,
+            f"method {method.upper()!r} is not permitted for {route.action_type!r} "
+            f"(allowed_methods: {list(route.allowed_methods)})",
+            route=route,
+        )
+    if gate_config is not None or authorizations is not None:
+        method_decision = authorize_method(
+            gate_config,
+            route.action_type,
+            method,
+            authorizations=authorizations,
+        )
+        if not method_decision.allow:
+            return Decision(False, method_decision.reason, route=route)
+
+    # Effective arguments for key rendering combine body fields with URL path
+    # parameters (so bodyless GET/DELETE or path-parameterized PUT/PATCH work).
+    template_args: dict[str, Any] = dict(body) if isinstance(body, Mapping) else {}
+    for param_name, param_value in path_params.items():
+        template_args.setdefault(param_name, param_value)
+
+    # Resolve bound tenant early so bodyless memory GET/DELETE can also bind tenant.
+    if bound_tenant is None and storage is not None and hasattr(storage, "get_run"):
+        try:
+            run_obj = storage.get_run(run_id)
+            if run_obj and getattr(run_obj, "metadata", None):
+                meta_tenant = run_obj.metadata.get("tenant_id") or run_obj.metadata.get("tenant")
+                if meta_tenant and str(meta_tenant).strip():
+                    bound_tenant = str(meta_tenant).strip()
+        except Exception:
+            pass
+
+    if (
+        is_memory_template(route.key_template)
+        and bound_tenant is not None
+        and (not body or method.upper() in ("GET", "DELETE"))
+    ):
+        import string as _tenant_string
+
+        _tfields = [f for _, f, _, _ in _tenant_string.Formatter().parse(route.key_template) if f]
+        if "tenant_id" in _tfields and "tenant_id" not in template_args:
+            template_args["tenant_id"] = bound_tenant
+        elif "tenant" in _tfields and "tenant" not in template_args:
+            template_args["tenant"] = bound_tenant
 
     # A memory key's segments are colon-delimited, so a colon in a placeholder
     # value before the terminal segment shifts them and defeats the positional
@@ -559,9 +739,8 @@ def match_route(
         import string as _fields_string
 
         _fields = [f for _, f, _, _ in _fields_string.Formatter().parse(route.key_template) if f]
-        mapping = body if isinstance(body, Mapping) else {}
         for _field in _fields[:-1]:
-            _value = mapping.get(_field, "")
+            _value = template_args.get(_field, "")
             if ":" in str(normalize_key_value(_value)):
                 return Decision(
                     False,
@@ -572,7 +751,7 @@ def match_route(
                 )
 
     try:
-        rendered = render_key(route.key_template, body)
+        rendered = render_key(route.key_template, template_args)
     except GatewayConfigError as exc:
         return Decision(False, f"gateway configuration error: {exc}")
 
@@ -580,23 +759,12 @@ def match_route(
     # tenant in the rendered identity. When a bound tenant is configured or
     # present in the run context, a claim whose tenant namespace does not match
     # is denied at the gate rather than surfacing later as a breach.
-    if bound_tenant is None and storage is not None and hasattr(storage, "get_run"):
-        try:
-            run_obj = storage.get_run(run_id)
-            if run_obj and getattr(run_obj, "metadata", None):
-                meta_tenant = run_obj.metadata.get("tenant_id") or run_obj.metadata.get("tenant")
-                if meta_tenant and str(meta_tenant).strip():
-                    bound_tenant = str(meta_tenant).strip()
-        except Exception:
-            pass
-
     if is_memory_key(rendered) and bound_tenant is not None:
         import string as _string
 
         fields = [f for _, f, _, _ in _string.Formatter().parse(route.key_template) if f]
         tenant_field = "tenant_id" if "tenant_id" in fields else "tenant"
-        mapping = body if isinstance(body, Mapping) else {}
-        tenant_in_key = str(normalize_key_value(mapping.get(tenant_field, "")))
+        tenant_in_key = str(normalize_key_value(template_args.get(tenant_field, "")))
         if tenant_in_key != bound_tenant:
             return Decision(
                 False,
@@ -707,6 +875,9 @@ class GatewayServer:
         routes: list[Route],
         port: int = 0,
         bound_tenant: str | None = None,
+        gate_config: Mapping[str, Any] | None = None,
+        authorizations: Mapping[str, Any] | None = None,
+        audit_events: bool = False,
     ) -> None:
         """Bind the proxy and build the handler that enforces ``routes``.
 
@@ -718,6 +889,10 @@ class GatewayServer:
         self._run_id = run_id
         self._routes = routes
         self._bound_tenant = bound_tenant
+        self._gate_config = gate_config
+        self._authorizations = authorizations
+        self._audit_events = audit_events
+        self.audit_records: list[dict[str, Any]] = []
         server = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -930,6 +1105,8 @@ class GatewayServer:
                         bound_tenant=effective_tenant,
                         storage=storage,
                         consumed_authorities=consumed,
+                        gate_config=server._gate_config,
+                        authorizations=server._authorizations,
                     )
                     if not decision.allow or decision.route is None or decision.key is None:
                         self._respond(
@@ -939,15 +1116,10 @@ class GatewayServer:
 
                     from continuum.actions.ledger import ActionLedger
 
-                    # The route's scheme picks the transport: an http upstream
-                    # gets a plain connection, an https one the TLS one. Hardcoded
-                    # https, a plain-HTTP upstream -- a local service, an internal
-                    # address behind a TLS terminator -- was unreachable at all:
-                    # the handshake to its cleartext port failed as
-                    # WRONG_VERSION_NUMBER before any byte was forwarded, the
-                    # claim settled UNKNOWN, and nothing was recorded.
                     scheme = decision.route.scheme
-                    parts = urlsplit(f"{scheme}://{decision.route.host}{self.path}")
+                    path_params = _extract_path_params(decision.route.path_template, self.path) or {}
+                    upstream_path = _resolve_upstream_path(decision.route, self.path, path_params)
+                    parts = urlsplit(f"{scheme}://{decision.route.host}{upstream_path}")
                     import http.client as http_client
 
                     conn: Any = (
@@ -965,15 +1137,14 @@ class GatewayServer:
                         if "content-type" not in {k.lower() for k in headers}:
                             headers["Content-Type"] = "application/json"
                         headers["Content-Length"] = str(len(payload))
+                    request_hash = hashlib.sha256(
+                        f"{method.upper()} {upstream_path}\n".encode() + raw
+                    ).hexdigest()
                     try:
-                        conn.request(method, self.path, body=payload, headers=headers)
+                        conn.request(method, upstream_path, body=payload, headers=headers)
                         resp = conn.getresponse()
                         resp_body = _read_bounded_response(resp, MAX_RESPONSE_BYTES)
                         if resp_body is None:
-                            # An upstream that cannot answer inside the cap is
-                            # the same class of failure as one that cannot
-                            # answer at all: the side effect's state is
-                            # unknown, not completed.
                             ActionLedger(storage, run_id).fail(
                                 decision.key,
                                 f"upstream response exceeds {MAX_RESPONSE_BYTES} bytes",
@@ -983,14 +1154,6 @@ class GatewayServer:
                             return
                         status = resp.status
                     except (OSError, http_client.HTTPException) as exc:
-                        # A dropped connection (OSError) or a malformed/truncated
-                        # upstream response (http.client.HTTPException: IncompleteRead,
-                        # BadStatusLine, ...) is an *uncertain* outcome: the request may
-                        # already have reached the upstream and fired the effect. Settle
-                        # the claim UNKNOWN so recovery forces reconciliation. Catching
-                        # only OSError let HTTPException escape with the claim still
-                        # STARTED, and a retry then re-fired the effect the gateway
-                        # exists to make exactly-once.
                         ledger = ActionLedger(storage, run_id)
                         ledger.fail(decision.key, f"upstream I/O error: {exc}", certain=False)
                         self._respond(
@@ -1003,29 +1166,62 @@ class GatewayServer:
                             close()
 
                     ledger = ActionLedger(storage, run_id)
+                    is_mutating = method.upper() in MUTATING_METHODS
+                    audit_payload: dict[str, Any] = {
+                        "tool": "http",
+                        "method": method.upper(),
+                        "path": f"{scheme}://{parts.netloc}{upstream_path}",
+                        "key": decision.key,
+                        "request_hash": request_hash,
+                        "status": status,
+                        "via": "gateway",
+                    }
+                    if is_mutating:
+                        logger.info(
+                            "gateway audit method=%s path=%s key=%s request_hash=%s status=%d",
+                            audit_payload["method"],
+                            audit_payload["path"],
+                            audit_payload["key"],
+                            audit_payload["request_hash"],
+                            status,
+                        )
+                        server.audit_records.append(audit_payload)
+
                     if status < 400:
                         ledger.complete(
-                            decision.key, external_id=f"{method} {self.path} -> {status}"
+                            decision.key, external_id=f"{method} {upstream_path} -> {status}"
                         )
                         storage.append_event(
                             run_id,
                             EventType.TOOL_COMPLETED,
-                            {
-                                "tool": "http",
-                                "path": f"{scheme}://{parts.netloc}{self.path}",
-                                "status": status,
-                                "via": "gateway",
-                            },
+                            audit_payload,
                             source=Origin.EXTERNAL_AGENT,
                         )
                     elif status < 500:
                         ledger.fail(decision.key, f"upstream rejected: HTTP {status}", certain=True)
+                        if is_mutating and server._audit_events:
+                            storage.append_event(
+                                run_id,
+                                EventType.TOOL_COMPLETED,
+                                audit_payload,
+                                source=Origin.EXTERNAL_AGENT,
+                            )
                     else:
                         ledger.fail(
                             decision.key, f"upstream server error: HTTP {status}", certain=False
                         )
+                        if is_mutating and server._audit_events:
+                            storage.append_event(
+                                run_id,
+                                EventType.TOOL_COMPLETED,
+                                audit_payload,
+                                source=Origin.EXTERNAL_AGENT,
+                            )
 
                     self.send_response(status)
+                    if status in (204, 304):
+                        self.end_headers()
+                        return
                     self.send_header(
                         "Content-Type", resp.getheader("Content-Type", "application/json")
                     )
