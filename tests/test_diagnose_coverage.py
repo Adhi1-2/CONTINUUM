@@ -92,3 +92,18 @@ def test_scan_hook_client_ignores_non_managed_continuum_string(tmp_path: Path) -
     assert report.wired is False
     assert report.details == ()
     assert report.summary == "claude-code: nothing configured"
+
+
+def test_scan_mcp_host_records_config_error_on_malformed_container(tmp_path: Path) -> None:
+    from continuum.agents.diagnose import _scan_mcp_host
+    from continuum.mcp.authz import load_policy
+
+    root = tmp_path / "proj"
+    home = tmp_path / "home"
+    root.mkdir()
+    home.mkdir()
+    (root / ".mcp.json").write_text('{"mcpServers": ["not-an-object"]}', encoding="utf-8")
+
+    policy = load_policy(root=root)
+    report = _scan_mcp_host("claude-code", root=root, home=home, policy=policy)
+    assert any("is not a claude-code config" in detail for detail in report.details)
