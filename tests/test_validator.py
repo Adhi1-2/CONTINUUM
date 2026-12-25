@@ -3,10 +3,14 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from continuum.environment import CallableProvider, StaticProvider, capture
+from continuum.events import Event, EventType
 from continuum.models import (
+    Action,
+    ActionStatus,
     Approval,
     ApprovalStatus,
     Component,
+    ConsumedInputs,
     Decision,
     Evidence,
     ExternalDependency,
@@ -15,13 +19,16 @@ from continuum.models import (
     ModelSpecificState,
     ModelState,
     Origin,
+    PendingWork,
+    PlanStep,
     Progress,
     Provenance,
     SemanticState,
+    StateCheckpoint,
     StateStatus,
     utcnow,
 )
-from continuum.state.validator import validate_state
+from continuum.state.validator import check_admissibility, validate_state
 
 
 def state(**overrides: object) -> SemanticState:
@@ -620,6 +627,33 @@ def test_full_validation_flags_a_self_certified_finding() -> None:
     assert not outcome.safe
 
 
+def test_full_validation_flags_a_self_certified_decision() -> None:
+    """A valid decision with self-certified provenance requires review (#2581)."""
+    outcome = validate_state(
+        state(
+            external_dependencies=[ExternalDependency(resource="dataset", version="v3")],
+            decisions=[
+                Decision(
+                    decision_id="d_llm",
+                    decision="proceed with batch",
+                    status=StateStatus.VALID,
+                    provenance=Provenance(origin=Origin.LLM, source_sequence=10),
+                )
+            ],
+        ),
+        checkpoint_environment=capture("run_4821", StaticProvider(dataset="v3")),
+        current_environment=capture("run_4821", StaticProvider(dataset="v3")),
+    )
+    entry = next(
+        e
+        for e in outcome.report.statuses
+        if e.component is Component.DECISION and e.component_id == "d_llm"
+    )
+    assert entry.status is StateStatus.REQUIRES_REVIEW
+    assert entry.detail == "derived from llm and not independently verified"
+    assert not outcome.safe
+
+
 def test_scoped_revalidation_spares_an_out_of_scope_self_certified_finding() -> None:
     """A scoped repair of ``dataset`` must not re-taint a self-certified finding
     that has nothing to do with ``dataset``.
@@ -646,3 +680,434 @@ def test_scoped_revalidation_spares_an_out_of_scope_self_certified_finding() -> 
     )
     assert outcome.state.findings[0].status is StateStatus.VALID
     assert outcome.safe
+
+
+# --- plan component validation (issue #1973) ------------------------------- #
+
+
+def test_plan_validation_empty_step_id() -> None:
+    """Empty or blank plan step_ids must be flagged as CONFLICTED (#1973)."""
+    for empty_id in ("", "   "):
+        outcome = validate_state(state(plan=[PlanStep(step_id=empty_id, description="step empty")]))
+        plan_entries = [
+            e
+            for e in outcome.report.statuses
+            if e.component is Component.PLAN and e.status is StateStatus.CONFLICTED
+        ]
+        assert any(e.detail == "plan unit id must be non-empty" for e in plan_entries)
+
+
+def test_plan_validation_duplicate_step_id() -> None:
+    """Duplicate step_ids in a plan must be flagged as CONFLICTED (#1973)."""
+    outcome = validate_state(
+        state(
+            plan=[
+                PlanStep(step_id="u1", description="step 1"),
+                PlanStep(step_id="u1", description="step 1 duplicate"),
+            ]
+        )
+    )
+    plan_entries = [
+        e
+        for e in outcome.report.statuses
+        if e.component is Component.PLAN and e.status is StateStatus.CONFLICTED
+    ]
+    assert any(e.detail == "duplicate plan unit id 'u1'" for e in plan_entries)
+
+
+def test_plan_validation_dangling_depends_on() -> None:
+    """A step depending on an absent step_id must be flagged as CONFLICTED (#1973)."""
+    outcome = validate_state(
+        state(
+            plan=[
+                PlanStep(step_id="u1", description="step 1", depends_on=["u_missing"]),
+            ]
+        )
+    )
+    plan_entries = [
+        e
+        for e in outcome.report.statuses
+        if e.component is Component.PLAN and e.status is StateStatus.CONFLICTED
+    ]
+    assert any(
+        e.component_id == "u1" and e.detail == "depends_on 'u_missing' not in plan"
+        for e in plan_entries
+    )
+
+
+def test_plan_validation_dependency_cycles() -> None:
+    """Self-dependencies, two-node cycles, and multi-node cycles must be flagged (#1973)."""
+    # 1. Self dependency: u1 -> u1
+    outcome_self = validate_state(
+        state(plan=[PlanStep(step_id="u1", description="step 1", depends_on=["u1"])])
+    )
+    entries_self = [
+        e
+        for e in outcome_self.report.statuses
+        if e.component is Component.PLAN and e.status is StateStatus.CONFLICTED
+    ]
+    assert any("cycle detected: u1 -> u1" in e.detail for e in entries_self)
+
+    # 2. Two-node cycle: u1 -> u2 -> u1
+    outcome_two = validate_state(
+        state(
+            plan=[
+                PlanStep(step_id="u1", description="step 1", depends_on=["u2"]),
+                PlanStep(step_id="u2", description="step 2", depends_on=["u1"]),
+            ]
+        )
+    )
+    entries_two = [
+        e
+        for e in outcome_two.report.statuses
+        if e.component is Component.PLAN and e.status is StateStatus.CONFLICTED
+    ]
+    assert any("cycle detected:" in e.detail for e in entries_two)
+
+    # 3. Three-node cycle: u1 -> u2 -> u3 -> u1
+    outcome_three = validate_state(
+        state(
+            plan=[
+                PlanStep(step_id="u1", description="step 1", depends_on=["u2"]),
+                PlanStep(step_id="u2", description="step 2", depends_on=["u3"]),
+                PlanStep(step_id="u3", description="step 3", depends_on=["u1"]),
+            ]
+        )
+    )
+    entries_three = [
+        e
+        for e in outcome_three.report.statuses
+        if e.component is Component.PLAN and e.status is StateStatus.CONFLICTED
+    ]
+    assert any("cycle detected:" in e.detail for e in entries_three)
+
+
+def test_plan_validation_well_formed_plan_has_no_conflicts() -> None:
+    """A valid plan with unique ids and satisfiable dependencies produces no conflicts (#1973)."""
+    outcome = validate_state(
+        state(
+            plan=[
+                PlanStep(
+                    step_id="u1",
+                    description="step 1",
+                    provenance=Provenance(origin=Origin.DETERMINISTIC),
+                ),
+                PlanStep(
+                    step_id="u2",
+                    description="step 2",
+                    depends_on=["u1"],
+                    provenance=Provenance(origin=Origin.DETERMINISTIC),
+                ),
+            ]
+        ),
+        checkpoint_environment=capture("run_4821", StaticProvider()),
+        current_environment=capture("run_4821", StaticProvider()),
+    )
+    plan_conflicts = [
+        e
+        for e in outcome.report.statuses
+        if e.component is Component.PLAN and e.status is StateStatus.CONFLICTED
+    ]
+    assert not plan_conflicts
+
+
+# --- compaction status (#2255) ------------------------------------------------ #
+
+
+def _compaction_event(
+    sequence: int,
+    retained: object,
+    compacted: object,
+    summary: str | None = None,
+) -> Event:
+    """A PRECOMPACT_HOOK event with the given counts, for compaction tests."""
+    payload: dict[str, object] = {
+        "retained_events": retained,
+        "compacted_events": compacted,
+    }
+    if summary is not None:
+        payload["summary"] = summary
+    return Event(
+        run_id="run_4821",
+        sequence=sequence,
+        type=EventType.PRECOMPACT_HOOK,
+        payload=payload,
+    )
+
+
+def test_compaction_with_unparseable_retained_count_changes_nothing() -> None:
+    """A compaction record that cannot say how much it kept changes nothing.
+
+    ``retained_events`` arrives as free-form hook output, so a non-numeric
+    value is a malformed record, not a crash: the count falls back to zero
+    and the state is left exactly as it was.
+    """
+    original = state(
+        evidence=[
+            Evidence(
+                evidence_id="ev-96",
+                provenance=Provenance(source_sequence=96),
+            )
+        ]
+    )
+    outcome = validate_state(
+        original,
+        checkpoint_environment=capture("run_4821", StaticProvider()),
+        current_environment=capture("run_4821", StaticProvider()),
+        events=[_compaction_event(100, "not-a-number", 3)],
+    )
+    assert outcome.state.evidence[0].status is StateStatus.VALID
+    assert not [
+        e
+        for e in outcome.report.statuses
+        if e.component is Component.EVIDENCE and e.status is StateStatus.PARTIAL
+    ]
+
+
+def test_compaction_with_unparseable_compacted_count_changes_nothing() -> None:
+    """Same guard on the other count: an unreadable ``compacted_events`` is ignored."""
+    original = state(
+        evidence=[
+            Evidence(
+                evidence_id="ev-96",
+                provenance=Provenance(source_sequence=96),
+            )
+        ]
+    )
+    outcome = validate_state(
+        original,
+        checkpoint_environment=capture("run_4821", StaticProvider()),
+        current_environment=capture("run_4821", StaticProvider()),
+        events=[_compaction_event(100, 2, "three")],
+    )
+    assert outcome.state.evidence[0].status is StateStatus.VALID
+    assert not [
+        e
+        for e in outcome.report.statuses
+        if e.component is Component.EVIDENCE and e.status is StateStatus.PARTIAL
+    ]
+
+
+def test_compaction_summary_is_named_in_the_partial_entry() -> None:
+    """The compaction summary travels into the entry that downgrades the evidence.
+
+    Evidence folded before the compaction (sequence 96, inside the compacted
+    window 95-98) drops to PARTIAL, and the entry says why in the hook's own
+    words so the operator can tell a summary from a guess.
+    """
+    original = state(
+        evidence=[
+            Evidence(
+                evidence_id="ev-96",
+                provenance=Provenance(source_sequence=96),
+            )
+        ]
+    )
+    outcome = validate_state(
+        original,
+        checkpoint_environment=capture("run_4821", StaticProvider()),
+        current_environment=capture("run_4821", StaticProvider()),
+        events=[_compaction_event(100, 2, 3, summary="folded the morning context")],
+    )
+    assert outcome.state.evidence[0].status is StateStatus.PARTIAL
+    partials = [
+        e
+        for e in outcome.report.statuses
+        if e.component is Component.EVIDENCE
+        and e.component_id == "ev-96"
+        and e.status is StateStatus.PARTIAL
+    ]
+    assert len(partials) == 1
+    assert "summary: folded the morning context" in partials[0].detail
+    assert "context compacted at sequence 100" in partials[0].detail
+
+
+def test_compaction_with_no_evidence_in_the_window_changes_nothing() -> None:
+    """Counts that parse but match no evidence leave the state untouched.
+
+    Sequence 99 was retained by the compaction (the window starts at 98),
+    so nothing is downgraded and the validator returns the state as it was.
+    """
+    original = state(
+        evidence=[
+            Evidence(
+                evidence_id="ev-99",
+                provenance=Provenance(source_sequence=99),
+            )
+        ]
+    )
+    outcome = validate_state(
+        original,
+        checkpoint_environment=capture("run_4821", StaticProvider()),
+        current_environment=capture("run_4821", StaticProvider()),
+        events=[_compaction_event(100, 2, 3)],
+    )
+    assert outcome.state.evidence[0].status is StateStatus.VALID
+    assert not [
+        e
+        for e in outcome.report.statuses
+        if e.component is Component.EVIDENCE and e.status is StateStatus.PARTIAL
+    ]
+
+
+def _caused_by_events() -> list[Event]:
+    """Two evidence events where the second was caused by the first."""
+    return [
+        Event(
+            run_id="run_4821",
+            sequence=1,
+            type=EventType.EVIDENCE_ADDED,
+            payload={"evidence_id": "ev-a"},
+            event_id="evt-a",
+        ),
+        Event(
+            run_id="run_4821",
+            sequence=2,
+            type=EventType.EVIDENCE_ADDED,
+            payload={"evidence_id": "ev-b", "caused_by": ["evt-a"]},
+            event_id="evt-b",
+        ),
+    ]
+
+
+def _caused_by_state(
+    downstream_source: str = "other",
+    downstream_status: StateStatus = StateStatus.VALID,
+) -> SemanticState:
+    return state(
+        external_dependencies=[ExternalDependency(resource="dataset", version="v3")],
+        evidence=[
+            Evidence(
+                evidence_id="ev-a",
+                source="dataset",
+                provenance=Provenance(source_sequence=1, source_event_id="evt-a"),
+            ),
+            Evidence(
+                evidence_id="ev-b",
+                source=downstream_source,
+                status=downstream_status,
+                provenance=Provenance(source_sequence=2, source_event_id="evt-b"),
+            ),
+        ],
+    )
+
+
+def test_caused_by_taint_reaches_downstream_evidence() -> None:
+    """Staleness walks the caused_by edge: a changed dataset taints the evidence derived from it.
+
+    ``ev-a`` rests on the moved dataset, so it goes STALE; ``ev-b`` was
+    caused by ``ev-a``'s event, so it goes STALE too, with an entry naming
+    the hop it came down.
+    """
+    original = _caused_by_state()
+    outcome = validate_state(
+        original,
+        checkpoint_environment=capture("run_4821", StaticProvider(dataset="v3")),
+        current_environment=capture("run_4821", StaticProvider(dataset="v4")),
+        events=_caused_by_events(),
+    )
+    assert outcome.state.evidence[0].status is StateStatus.STALE
+    assert outcome.state.evidence[1].status is StateStatus.STALE
+    downstream = [
+        e
+        for e in outcome.report.statuses
+        if e.component is Component.EVIDENCE
+        and e.component_id == "ev-b"
+        and e.status is StateStatus.STALE
+    ]
+    assert len(downstream) == 1
+    assert "via caused_by from evt-a" in downstream[0].detail
+    # the input state is untouched
+    assert original.evidence[1].status is StateStatus.VALID
+
+
+def test_caused_by_skips_downstream_evidence_that_is_already_tainted() -> None:
+    """A downstream component the dependency pass already tainted is not tainted twice.
+
+    ``ev-b`` rests on the moved dataset too, so the dependency pass marks it
+    STALE first; the caused_by pass sees the entry already there and moves
+    on instead of adding a second, conflicting one.
+    """
+    outcome = validate_state(
+        _caused_by_state(downstream_source="dataset"),
+        checkpoint_environment=capture("run_4821", StaticProvider(dataset="v3")),
+        current_environment=capture("run_4821", StaticProvider(dataset="v4")),
+        events=_caused_by_events(),
+    )
+    entries = [
+        e
+        for e in outcome.report.statuses
+        if e.component is Component.EVIDENCE and e.component_id == "ev-b"
+    ]
+    assert len(entries) == 1
+    assert entries[0].status is StateStatus.STALE
+    assert "via caused_by" not in entries[0].detail
+
+
+def test_caused_by_skips_downstream_evidence_that_is_not_valid() -> None:
+    """A downstream component already recorded as STALE gets no fresh entry.
+
+    ``ev-b`` arrived STALE and nothing in this run re-taints it, so the
+    caused_by pass leaves it — and its record — exactly as it found them.
+    """
+    outcome = validate_state(
+        _caused_by_state(downstream_status=StateStatus.STALE),
+        checkpoint_environment=capture("run_4821", StaticProvider(dataset="v3")),
+        current_environment=capture("run_4821", StaticProvider(dataset="v4")),
+        events=_caused_by_events(),
+    )
+    assert outcome.state.evidence[1].status is StateStatus.STALE
+    assert not [
+        e
+        for e in outcome.report.statuses
+        if e.component is Component.EVIDENCE and e.component_id == "ev-b"
+    ]
+
+
+def test_check_admissibility_recognizes_pending_work_and_refuses_unknown_component() -> None:
+    """check_admissibility treats checkpoint pending_work task_ids as known and refuses unknown ones."""
+    cp = StateCheckpoint(
+        run_id="run_4821",
+        version=2,
+        state=state(
+            pending_work=[
+                PendingWork(task_id="task_known", description="existing queued task"),
+            ]
+        ),
+    )
+    ok_action = Action(
+        action_id="act_ok",
+        run_id="run_4821",
+        action_type="tool.ok",
+        status=ActionStatus.COMPLETED,
+        consumed_inputs=ConsumedInputs(component_ids=["task_known"]),
+    )
+    assert check_admissibility(cp, [ok_action]).admissible is True
+
+    bad_action = Action(
+        action_id="act_bad",
+        run_id="run_4821",
+        action_type="tool.bad",
+        status=ActionStatus.COMPLETED,
+        consumed_inputs=ConsumedInputs(component_ids=["task_after"]),
+    )
+    refusal = check_admissibility(cp, [ok_action, bad_action])
+    assert refusal.admissible is False
+    assert refusal.blocking == (bad_action,)
+    assert "component 'task_after' not in checkpoint" in refusal.reason
+
+
+def test_check_admissibility_refuses_future_checkpoint_seq() -> None:
+    """check_admissibility refuses completed actions that consumed a newer checkpoint version."""
+    cp = StateCheckpoint(run_id="run_4821", version=2, state=state())
+    newer_action = Action(
+        action_id="act_seq",
+        run_id="run_4821",
+        action_type="tool.seq",
+        status=ActionStatus.COMPLETED,
+        consumed_inputs=ConsumedInputs(checkpoint_seq=3),
+    )
+    refusal = check_admissibility(cp, [newer_action])
+    assert refusal.admissible is False
+    assert refusal.blocking == (newer_action,)
+    assert "checkpoint_seq 3 after checkpoint version 2" in refusal.reason

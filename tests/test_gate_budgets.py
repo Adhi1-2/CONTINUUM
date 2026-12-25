@@ -153,7 +153,9 @@ def test_decide_refuses_when_action_type_budget_exhausted(tmp_path: Path) -> Non
 
 
 def test_decide_refuses_when_authorization_bound_budget_exhausted(tmp_path: Path) -> None:
-    auth_id = resolve_authorization_id("send_invoice", None, {"customer": "acme", "invoice_id": "INV-007"})
+    auth_id = resolve_authorization_id(
+        "send_invoice", None, {"customer": "acme", "invoice_id": "INV-007"}
+    )
     assert auth_id is not None
 
     budgets = {
@@ -184,7 +186,9 @@ def test_decide_refuses_when_authorization_bound_budget_exhausted(tmp_path: Path
     assert "2 of 2" in exhausted.reason
     assert "remaining=0" in exhausted.reason
 
-    other_key = str(idempotency_key("send_invoice", None, scope="run_1", key="invoice:acme:INV-008"))
+    other_key = str(
+        idempotency_key("send_invoice", None, scope="run_1", key="invoice:acme:INV-008")
+    )
     other = decide(
         {"send_invoice": {"key_template": "invoice:{customer}:{invoice_id}"}},
         "send_invoice",
@@ -472,7 +476,9 @@ def test_recovery_engine_and_resume_surface_exhausted_budgets(
     assert decision.budget_status is not None
     assert decision.budget_status["exhausted"] is True
     assert any("budget exhausted (action_type)" in r for r in decision.rationale)
-    assert any("recovery budget exhausted for dependency: ext:billing" in r for r in decision.rationale)
+    assert any(
+        "recovery budget exhausted for dependency: ext:billing" in r for r in decision.rationale
+    )
     assert any("budget exhausted (action_type)" in e for e in decision.contract.evidence)
     assert any("budget exhausted (dependency)" in e for e in decision.contract.evidence)
 

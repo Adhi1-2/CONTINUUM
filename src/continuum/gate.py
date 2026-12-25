@@ -30,16 +30,20 @@ intent, and silently letting everything through would defeat it.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from continuum.actions.idempotency import idempotency_key
 from continuum.events import EventType
 
+if TYPE_CHECKING:
+    from continuum.adapters.verification import ConsensusResult, SecondModelConfig
+
 __all__ = [
     "BUDGET_MODES",
+    "DEFAULT_ALLOWED_METHODS",
     "DEFAULT_GATE_CONFIG_PATH",
     "Decision",
     "GateBudgetSettings",
@@ -53,6 +57,9 @@ __all__ = [
     "load_gate_config",
     "load_gate_budget_config",
     "check_action_budgets",
+    "load_gate_authorizations",
+    "authorize_method",
+    "load_second_model_config",
     "normalize_key_value",
     "render_key",
     "derive_memory_key",
@@ -66,6 +73,9 @@ __all__ = [
 
 #: Allowed enforcement modes for gate budget checks.
 BUDGET_MODES = ("fail_closed", "advisory_only")
+
+#: Safe read-only HTTP method default for per-method authorization.
+DEFAULT_ALLOWED_METHODS = ("GET",)
 
 #: Where the gate configuration lives, relative to the project root the hook
 #: runs in. JSON, matching the existing ``.continuum/mcp-policy.json``
@@ -235,6 +245,8 @@ class Decision:
     #: resembles by resource tokens. Non-empty only on unclaimed denials that
     #: look like deliberate divergence after a restore, never on allow.
     fork_candidates: tuple[Any, ...] = ()
+    #: Optional second-model consensus verdict when enabled in gate config (#2168).
+    consensus: ConsensusResult | None = None
     #: Structured budget evaluation outcome when budget enforcement is active.
     budget_status: dict[str, Any] | None = None
 
@@ -285,15 +297,22 @@ def split_memory_key(rendered: str) -> tuple[str, str] | None:
     return parts[2], ":".join(parts[3:])
 
 
+def _validate_allowed_methods(location: Path, owner: str, raw_methods: Any) -> tuple[str, ...]:
+    if (
+        not isinstance(raw_methods, list)
+        or not raw_methods
+        or not all(isinstance(m, str) and m.strip() for m in raw_methods)
+    ):
+        raise GateConfigError(
+            f"{location}: {owner} 'allowed_methods' must be a non-empty list of HTTP method names"
+        )
+    return tuple(m.strip().upper() for m in raw_methods)
+
+
 def _read_raw_gate_config(path: Path) -> tuple[dict[str, Any], Path] | None:
     """Validate and return the raw gate registry mapping plus its resolved path."""
     if not path.exists():
         return None
-    # Resolved once, and used by every message below. The point of #333 is that
-    # an operator debugging a gate refusal needs to know which file to open, and
-    # the relative form depends on the cwd of whatever invoked the hook. Two of
-    # these four messages were still relative, so the same error could name the
-    # file two different ways depending on which validation tripped.
     location = path.resolve()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -301,17 +320,24 @@ def _read_raw_gate_config(path: Path) -> tuple[dict[str, Any], Path] | None:
         raise GateConfigError(f"{location} is not valid JSON ({exc})") from exc
     if not isinstance(raw, dict) or not isinstance(raw.get("tools", {}), dict):
         raise GateConfigError(f"{location}: expected {{'tools': {{...}}}}")
-
     raw_budgets = raw.get("budgets")
     if raw_budgets is not None and (not isinstance(raw_budgets, str) or not raw_budgets.strip()):
         raise GateConfigError(f"{location}: 'budgets' must be a non-empty string path")
 
     budget_mode = raw.get("budget_mode")
-    if budget_mode is not None and (not isinstance(budget_mode, str) or budget_mode not in BUDGET_MODES):
-        raise GateConfigError(
-            f"{location}: 'budget_mode' must be one of {', '.join(BUDGET_MODES)}"
-        )
+    if budget_mode is not None and (
+        not isinstance(budget_mode, str) or budget_mode not in BUDGET_MODES
+    ):
+        raise GateConfigError(f"{location}: 'budget_mode' must be one of {', '.join(BUDGET_MODES)}")
 
+    raw_second_model = raw.get("second_model")
+    if raw_second_model is not None:
+        from continuum.adapters.verification import parse_second_model_config
+
+        try:
+            parse_second_model_config(raw_second_model, location=f"{location}: second_model")
+        except ValueError as exc:
+            raise GateConfigError(str(exc)) from exc
     tools = raw.get("tools") or {}
     for tool, spec in tools.items():
         if not isinstance(spec, dict) or not isinstance(spec.get("key_template"), str):
@@ -322,11 +348,20 @@ def _read_raw_gate_config(path: Path) -> tuple[dict[str, Any], Path] | None:
             dep_val = spec.get(dep_field)
             if dep_val is not None and not isinstance(dep_val, str):
                 raise GateConfigError(f"{location}: tool {tool!r} {dep_field!r} must be a string")
+        if spec.get("allowed_methods") is not None:
+            _validate_allowed_methods(location, f"tool {tool!r}", spec["allowed_methods"])
+        raw_tool_second_model = spec.get("second_model")
+        if raw_tool_second_model is not None:
+            from continuum.adapters.verification import parse_second_model_config
+
+            try:
+                parse_second_model_config(
+                    raw_tool_second_model, location=f"{location}: tool {tool!r} second_model"
+                )
+            except ValueError as exc:
+                raise GateConfigError(str(exc)) from exc
         raw_similarity = spec.get("similarity")
         if raw_similarity is not None:
-            # Validated here rather than at classify time so a typo in the
-            # registry breaks the gate loudly on the next call instead of
-            # silently degrading every classification for that tool (#1029).
             from continuum.replay_similarity import similarity_backend
 
             try:
@@ -358,6 +393,19 @@ def _read_raw_gate_config(path: Path) -> tuple[dict[str, Any], Path] | None:
                 raise GateConfigError(
                     f"{location}: tool {tool!r} memory template {template!r} "
                     f"must include placeholders {required_fields}, missing {missing}"
+                )
+    raw_auth = raw.get("authorizations")
+    if raw_auth is not None:
+        if not isinstance(raw_auth, dict):
+            raise GateConfigError(f"{location}: 'authorizations' must be a mapping")
+        for auth_key, auth_spec in raw_auth.items():
+            if not isinstance(auth_spec, dict):
+                raise GateConfigError(f"{location}: authorization {auth_key!r} must be an object")
+            if auth_spec.get("allowed_methods") is not None:
+                _validate_allowed_methods(
+                    location,
+                    f"authorization {auth_key!r}",
+                    auth_spec["allowed_methods"],
                 )
     return raw, location
 
@@ -396,6 +444,96 @@ def load_gate_budget_config(path: Path) -> GateBudgetSettings:
                 budgets_path = candidate.resolve()
     budget_mode = str(raw.get("budget_mode") or "fail_closed")
     return GateBudgetSettings(budgets_path=budgets_path, budget_mode=budget_mode)
+
+
+def load_gate_authorizations(path: Path) -> dict[str, dict[str, Any]]:
+    """Load optional per-authorization ``allowed_methods`` rules from gate config."""
+    loaded = _read_raw_gate_config(path)
+    if loaded is None:
+        return {}
+    raw, _ = loaded
+    auth = raw.get("authorizations")
+    return dict(auth) if isinstance(auth, dict) else {}
+
+
+def authorize_method(
+    config: Mapping[str, Any] | None,
+    target: str,
+    method: str,
+    *,
+    authorization_id: str | None = None,
+    authorizations: Mapping[str, Any] | None = None,
+    default_methods: tuple[str, ...] = DEFAULT_ALLOWED_METHODS,
+) -> Decision:
+    """Enforce per-method authorization for one tool or authorization bucket.
+
+    Defaults to ``GET`` only unless ``allowed_methods`` explicitly opts into
+    mutating HTTP methods.
+    """
+    normalized_method = str(method).strip().upper()
+    allowed: tuple[str, ...] | None = None
+
+    auth_map = authorizations
+    if (
+        auth_map is None
+        and isinstance(config, Mapping)
+        and isinstance(config.get("authorizations"), Mapping)
+    ):
+        auth_map = config["authorizations"]
+    tools_map = (
+        config["tools"]
+        if isinstance(config, Mapping) and isinstance(config.get("tools"), Mapping)
+        else config
+    )
+
+    if isinstance(auth_map, Mapping):
+        for lookup in (authorization_id, target):
+            if lookup and isinstance(auth_map.get(lookup), Mapping):
+                entry = auth_map[lookup]
+                raw_allowed = entry.get("allowed_methods")
+                if isinstance(raw_allowed, (list, tuple)):
+                    allowed = tuple(str(m).strip().upper() for m in raw_allowed)
+                    break
+
+    if allowed is None and isinstance(tools_map, Mapping):
+        spec = tools_map.get(target)
+        if isinstance(spec, Mapping):
+            raw_allowed = spec.get("allowed_methods")
+            if isinstance(raw_allowed, (list, tuple)):
+                allowed = tuple(str(m).strip().upper() for m in raw_allowed)
+
+    effective_allowed = (
+        allowed if allowed is not None else tuple(m.upper() for m in default_methods)
+    )
+    if normalized_method not in effective_allowed:
+        return Decision(
+            False,
+            f"method {normalized_method!r} is not permitted for {target!r} "
+            f"(allowed_methods: {list(effective_allowed)})",
+        )
+    return Decision(True, f"method {normalized_method!r} permitted for {target!r}")
+
+
+def load_second_model_config(path: Path) -> SecondModelConfig | None:
+    """Read optional ``second_model`` configuration from ``gate.json`` (issue #2168)."""
+    if not path.exists():
+        return None
+    location = path.resolve()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise GateConfigError(f"{location} is not valid JSON ({exc})") from exc
+    if not isinstance(raw, dict):
+        raise GateConfigError(f"{location}: expected {{'tools': {{...}}}}")
+    section = raw.get("second_model")
+    if section is None:
+        return None
+    from continuum.adapters.verification import parse_second_model_config
+
+    try:
+        return parse_second_model_config(section, location=f"{location}: second_model")
+    except ValueError as exc:
+        raise GateConfigError(str(exc)) from exc
 
 
 def normalize_key_value(value: Any) -> Any:
@@ -705,13 +843,64 @@ def _with_budget_status(decision: Decision, budget_status: dict[str, Any] | None
     if budget_status is None:
         return decision
     reason = decision.reason
-    if decision.allow and budget_status.get("exhausted") and budget_status.get("budget_mode") == "advisory_only":
+    if (
+        decision.allow
+        and budget_status.get("exhausted")
+        and budget_status.get("budget_mode") == "advisory_only"
+    ):
         reason = f"{reason} (advisory warning: {budget_status['reason']})"
     return Decision(
         allow=decision.allow,
         reason=reason,
         fork_candidates=decision.fork_candidates,
         budget_status=budget_status,
+    )
+
+
+def _apply_second_model_consensus(
+    decision: Decision,
+    *,
+    tool_name: str,
+    tool_input: Mapping[str, Any],
+    second_model: SecondModelConfig | Mapping[str, Any] | None,
+    consensus_verifier: Callable[[str], Any] | None,
+    primary_reasoning: str,
+) -> Decision:
+    if not decision.allow or (second_model is None and consensus_verifier is None):
+        return decision
+    from continuum.security.trust_gate import verify_action
+
+    try:
+        result = verify_action(
+            action=tool_name,
+            context=tool_input,
+            primary_reasoning=primary_reasoning,
+            config=second_model,
+            verifier=consensus_verifier,
+        )
+    except ValueError as exc:
+        return Decision(
+            False,
+            f"gate configuration error: {exc}",
+            budget_status=decision.budget_status,
+        )
+
+    if not result.agreed:
+        prefix = (
+            "SECOND_MODEL_DISAGREED" if result.status == "disagreed" else "SECOND_MODEL_UNAVAILABLE"
+        )
+        return Decision(
+            False,
+            f"{prefix}: {result.reason}",
+            consensus=result,
+            budget_status=decision.budget_status,
+        )
+    return Decision(
+        True,
+        decision.reason,
+        fork_candidates=decision.fork_candidates,
+        consensus=result,
+        budget_status=decision.budget_status,
     )
 
 
@@ -724,6 +913,11 @@ def decide(
     actions_by_key: Mapping[str, Any],
     storage: Any | None = None,
     consumed_authorities: Mapping[str, Any] | None = None,
+    method: str | None = None,
+    authorizations: Mapping[str, Any] | None = None,
+    second_model: SecondModelConfig | Mapping[str, Any] | None = None,
+    consensus_verifier: Callable[[str], Any] | None = None,
+    primary_reasoning: str | None = None,
     events: Any | None = None,
     budgets: Mapping[str, Any] | None = None,
     budget_mode: str = "fail_closed",
@@ -742,10 +936,73 @@ def decide(
     when ``consumed_authorities`` is supplied (issue #289b). When ``budgets``
     or ``recovery_ledger`` are supplied, action-type, authorization-bound,
     and dependency budgets are enforced according to ``budget_mode``.
+    When ``method`` is supplied alongside per-method authorization rules,
+    ``authorize_method`` enforces ``GET``-only by default unless mutating
+    methods are opted in. When ``second_model`` or ``consensus_verifier`` is
+    provided for an allowed gated call, second-model consensus runs before
+    permitting execution.
     """
     if budget_mode not in BUDGET_MODES:
         raise GateConfigError(f"'budget_mode' must be one of {', '.join(BUDGET_MODES)}")
+    verdict = _decide_core(
+        config,
+        tool_name,
+        tool_input,
+        run_id=run_id,
+        actions_by_key=actions_by_key,
+        storage=storage,
+        consumed_authorities=consumed_authorities,
+        method=method,
+        authorizations=authorizations,
+        events=events,
+        budgets=budgets,
+        budget_mode=budget_mode,
+        recovery_ledger=recovery_ledger,
+        dependency=dependency,
+    )
+    if not verdict.allow:
+        return verdict
+    spec = config.get(tool_name) if config is not None else None
+    if config is not None and spec is None:
+        return verdict
+    effective_sm = (
+        spec.get("second_model")
+        if isinstance(spec, Mapping) and spec.get("second_model") is not None
+        else second_model
+    )
+    reasoning_text = (
+        primary_reasoning
+        if primary_reasoning is not None
+        else str(tool_input.get("reasoning", "") or "")
+    )
+    return _apply_second_model_consensus(
+        verdict,
+        tool_name=tool_name,
+        tool_input=tool_input,
+        second_model=effective_sm,
+        consensus_verifier=consensus_verifier,
+        primary_reasoning=reasoning_text,
+    )
 
+
+def _decide_core(
+    config: Mapping[str, Mapping[str, Any]] | None,
+    tool_name: str,
+    tool_input: Mapping[str, Any],
+    *,
+    run_id: str,
+    actions_by_key: Mapping[str, Any],
+    storage: Any | None = None,
+    consumed_authorities: Mapping[str, Any] | None = None,
+    method: str | None = None,
+    authorizations: Mapping[str, Any] | None = None,
+    events: Any | None = None,
+    budgets: Mapping[str, Any] | None = None,
+    budget_mode: str = "fail_closed",
+    recovery_ledger: Any | None = None,
+    dependency: str | None = None,
+) -> Decision:
+    """Evaluate ledger, authority, and key rules prior to second-model consensus."""
     # Authority resurrection check (issue #289b): if any string value in the
     # tool input matches a consumed authority, refuse before any ledger check.
     # The check is value-based rather than field-name based so that drift in
@@ -764,6 +1021,18 @@ def decide(
     spec = config.get(tool_name)
     if spec is None:
         return Decision(True, "tool is not gated")
+
+    if method is not None and (
+        spec.get("allowed_methods") is not None or authorizations is not None
+    ):
+        method_decision = authorize_method(
+            config,
+            tool_name,
+            method,
+            authorizations=authorizations,
+        )
+        if not method_decision.allow:
+            return method_decision
 
     action_type = spec.get("action_type") or tool_name
     try:

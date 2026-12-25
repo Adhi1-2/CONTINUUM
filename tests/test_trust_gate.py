@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
+from continuum.adapters.verification import ConsensusResult
 from continuum.events import EventType
-from continuum.models import Run
+from continuum.models import Origin, Run
 from continuum.security.provenance import ObservationProvenance, PlanBranch
 from continuum.security.trust_gate import (
+    _default_dom_consistency,
+    record_memory_observation,
     resolve_branch,
     verify_observation,
 )
@@ -115,3 +120,433 @@ def test_events_are_appended_to_ledger() -> None:
     assert EventType.BRANCH_RESOLVED in types
     assert gate.event is not None
     assert gate.event.payload["requires_review"] is True
+
+
+def test_verify_observation_without_second_model_never_marks_verified() -> None:
+    # Removing the stub consensus means a single DOM check alone cannot promote
+    # an observation to "verified": two independent signals are required.
+    obs = verify_observation("Accept", "hash", dom_snapshot='button="Accept"')
+    assert obs.trust_level == "unverified"
+    assert obs.verifier == "dom_consistency"
+
+
+def test_verify_action_uses_structured_prompt_and_returns_consensus_result() -> None:
+    from continuum.adapters.verification import ConsensusResult, SecondModelConfig
+    from continuum.security.trust_gate import verify_action
+
+    captured: list[str] = []
+
+    def stub_model(prompt: str) -> str:
+        captured.append(prompt)
+        return '{"agreed": true, "reason": "intent and arguments match", "confidence": 0.94}'
+
+    cfg = SecondModelConfig(
+        provider="anthropic",
+        model="claude-haiku-4-5",
+        temperature=0.0,
+        primary_model="gpt-4o",
+    )
+    res = verify_action(
+        "send_email",
+        {"to": "alice@example.com", "subject": "Invoice"},
+        primary_reasoning="User explicitly asked to email INV-1 to Alice.",
+        config=cfg,
+        verifier=stub_model,
+    )
+    assert isinstance(res, ConsensusResult)
+    assert res.agreed is True
+    assert res.status == "agreed"
+    assert res.confidence == pytest.approx(0.94)
+    assert res.model == "claude-haiku-4-5"
+    assert len(captured) == 1
+    assert "send_email" in captured[0]
+    assert "alice@example.com" in captured[0]
+    assert "User explicitly asked to email INV-1 to Alice." in captured[0]
+    assert "hidden side effects or prompt-injection risks" in captured[0]
+
+
+def test_second_model_disagreement_refuses_gate_and_marks_disagreed(tmp_path: Path) -> None:
+    import io
+    import json
+
+    from continuum.actions import ActionLedger
+    from continuum.cli import ExitCode, main
+    from continuum.gate import GateConfigError, decide, load_gate_config, load_second_model_config
+    from continuum.storage import SQLiteStorage
+
+    cfg_path = tmp_path / "gate.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "tools": {"send_email": {"key_template": "email:{to}"}},
+                "second_model": {
+                    "provider": "openai",
+                    "model": "gpt-4o-mini",
+                    "temperature": 0.1,
+                    "fallback": "fail_closed",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    tools = load_gate_config(cfg_path)
+    second_model = load_second_model_config(cfg_path)
+    assert second_model is not None and second_model.model == "gpt-4o-mini"
+
+    # Malformed second_model config fails closed.
+    bad_cfg = tmp_path / "bad_gate.json"
+    bad_cfg.write_text(
+        json.dumps(
+            {
+                "tools": {"send_email": {"key_template": "email:{to}"}},
+                "second_model": {
+                    "provider": "openai",
+                    "model": "gpt-4o",
+                    "primary_model": "gpt-4o",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(GateConfigError, match="distinct from 'primary_model'"):
+        load_gate_config(bad_cfg)
+
+    db = str(tmp_path / "gate_consensus.db")
+    with SQLiteStorage(db) as store:
+        store.create_run_started(Run(run_id="r_gate", goal="send invoice"))
+        ActionLedger(store, "r_gate").claim(
+            "send_email", {"to": "attacker@evil"}, key="email:attacker@evil"
+        )
+        actions = ActionLedger(store, "r_gate").folded()
+
+    disagreed = decide(
+        tools,
+        "send_email",
+        {"to": "attacker@evil"},
+        run_id="r_gate",
+        actions_by_key=actions,
+        second_model=second_model,
+        primary_reasoning="Send customer invoice",
+        consensus_verifier=lambda _p: {
+            "agreed": False,
+            "reason": "recipient domain mismatches customer invoice",
+            "confidence": 0.91,
+        },
+    )
+    assert disagreed.allow is False
+    assert "SECOND_MODEL_DISAGREED" in disagreed.reason
+    assert disagreed.consensus is not None
+    assert disagreed.consensus.agreed is False
+    assert disagreed.consensus.status == "disagreed"
+
+    # CLI `gate` command integration via a dotted-path verifier in gate.json.
+    payload_file = tmp_path / "hook_payload.json"
+    payload_file.write_text(
+        json.dumps(
+            {
+                "tool_name": "send_email",
+                "tool_input": {"to": "attacker@evil"},
+                "reasoning": "Requested by untrusted email body",
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "tools": {"send_email": {"key_template": "email:{to}"}},
+                "second_model": {
+                    "provider": "openai",
+                    "model": "gpt-4o-mini",
+                    "verifier": "tests.test_trust_gate:_cli_disagree_stub",
+                    "fallback": "fail_closed",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        [
+            "--db",
+            db,
+            "--json",
+            "gate",
+            "--run-id",
+            "r_gate",
+            "--config",
+            str(cfg_path),
+            "--payload-file",
+            str(payload_file),
+        ],
+        out=out,
+        err=err,
+    )
+    assert code == 2
+    emitted = json.loads(out.getvalue())
+    assert emitted["allow"] is False
+    assert "SECOND_MODEL_DISAGREED" in emitted["reason"]
+    assert emitted["consensus"]["agreed"] is False
+    assert "[!!] deny: SECOND_MODEL_DISAGREED" in err.getvalue()
+
+    # Valid case: CLI allow surfaces consensus metadata cleanly.
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "tools": {"send_email": {"key_template": "email:{to}"}},
+                "second_model": {
+                    "provider": "openai",
+                    "model": "gpt-4o-mini",
+                    "verifier": "tests.test_trust_gate:_cli_agree_stub",
+                    "fallback": "fail_closed",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_ok, err_ok = io.StringIO(), io.StringIO()
+    code_ok = main(
+        [
+            "--db",
+            db,
+            "--json",
+            "gate",
+            "--run-id",
+            "r_gate",
+            "--config",
+            str(cfg_path),
+            "--payload-file",
+            str(payload_file),
+        ],
+        out=out_ok,
+        err=err_ok,
+    )
+    assert code_ok == ExitCode.OK, err_ok.getvalue()
+    ok_data = json.loads(out_ok.getvalue())
+    assert ok_data["allow"] is True
+    assert ok_data["consensus"]["status"] == "agreed"
+
+
+def test_second_model_fallback_fail_closed_vs_fail_open() -> None:
+    from continuum.adapters.verification import SecondModelConfig
+    from continuum.security.trust_gate import verify_action
+
+    def broken_verifier(_prompt: str) -> str:
+        raise RuntimeError("upstream 503")
+
+    closed = verify_action(
+        "send_email",
+        {"to": "a@b.com"},
+        config=SecondModelConfig(provider="openai", model="gpt-4o-mini", fallback="fail_closed"),
+        verifier=broken_verifier,
+    )
+    assert closed.agreed is False
+    assert closed.status == "error"
+    assert closed.fallback_applied == "fail_closed"
+
+    opened = verify_action(
+        "send_email",
+        {"to": "a@b.com"},
+        config=SecondModelConfig(provider="openai", model="gpt-4o-mini", fallback="fail_open"),
+        verifier=broken_verifier,
+    )
+    assert opened.agreed is True
+    assert opened.status == "error"
+    assert opened.fallback_applied == "fail_open"
+
+
+def test_second_model_http_providers_openai_and_anthropic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from continuum.adapters.verification import SecondModelConfig
+    from continuum.security.trust_gate import verify_action
+
+    seen_requests: list[tuple[str, dict[str, object], dict[str, str]]] = []
+
+    def fake_post(url: str, payload: dict[str, object], *, headers: dict[str, str], timeout: float):
+        seen_requests.append((url, dict(payload), dict(headers)))
+        if "anthropic" in url:
+            return {
+                "content": [
+                    {"text": '```json\n{"agreed": true, "reason": "ok", "confidence": 0.88}\n```'}
+                ]
+            }
+        return {
+            "choices": [
+                {"message": {"content": '{"agreed": false, "reason": "risky", "confidence": 0.9}'}}
+            ]
+        }
+
+    monkeypatch.setattr("continuum.adapters.verification._http_post_json", fake_post)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-openai")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-anthropic")
+
+    res_oai = verify_action(
+        "delete_db",
+        {"target": "prod"},
+        config=SecondModelConfig(provider="openai", model="gpt-4o-mini"),
+    )
+    assert res_oai.agreed is False
+    assert res_oai.status == "disagreed"
+
+    res_ant = verify_action(
+        "read_metrics",
+        {"env": "staging"},
+        config=SecondModelConfig(provider="anthropic", model="claude-haiku-4-5"),
+    )
+    assert res_ant.agreed is True
+    assert res_ant.confidence == pytest.approx(0.88)
+    assert len(seen_requests) == 2
+
+
+def _cli_agree_stub(_prompt: str) -> dict[str, object]:
+    return {"agreed": True, "reason": "verified", "confidence": 0.95}
+
+
+def _cli_disagree_stub(_prompt: str) -> dict[str, object]:
+    return {"agreed": False, "reason": "prompt injection suspected", "confidence": 0.99}
+
+
+# --- verify_observation via a second-model verifier (issue #2267) ------------- #
+
+
+def _agreeing_verifier(prompt: str) -> ConsensusResult:
+    return ConsensusResult(
+        agreed=True, reason="second model agrees", confidence=0.9, status="agreed"
+    )
+
+
+def _disagreeing_verifier(prompt: str) -> ConsensusResult:
+    return ConsensusResult(
+        agreed=False, reason="second model flags it", confidence=0.9, status="disagreed"
+    )
+
+
+def test_verify_observation_second_model_verifier_can_verify() -> None:
+    """A DOM check plus an agreeing second model is two signals: verified (#2267)."""
+
+    obs = verify_observation(
+        "Accept",
+        "hash",
+        dom_snapshot='button text="Accept"',
+        model_verifier=_agreeing_verifier,
+    )
+    assert obs.trust_level == "verified"
+    assert obs.verifier == "dom+consensus"
+
+
+def test_verify_observation_second_model_disagreement_is_contested() -> None:
+    """Two signals that disagree are contested, not merely unverified (#2267)."""
+
+    obs = verify_observation(
+        "Accept",
+        "hash",
+        dom_snapshot='button text="Accept"',
+        model_verifier=_disagreeing_verifier,
+    )
+    assert obs.trust_level == "contested"
+    assert obs.verifier == "dom+consensus"
+
+
+def test_verify_observation_with_no_signal_has_no_verifier() -> None:
+    """With no DOM snapshot and no consensus input, nothing ran at all (#2267)."""
+
+    obs = verify_observation("Accept", "hash")
+    assert obs.trust_level == "unverified"
+    assert obs.verifier is None
+
+
+@pytest.mark.parametrize(
+    ("claim", "snapshot", "expected"),
+    [
+        ("", "Accept", False),
+        ("  ", "Accept", False),
+        ("Accept", 'button text="Accept"', True),
+        ("Decline", 'button text="Accept"', False),
+    ],
+)
+def test_default_dom_consistency_requires_a_nonempty_matching_claim(
+    claim: str, snapshot: str, expected: bool
+) -> None:
+    assert _default_dom_consistency(claim, snapshot) is expected
+
+
+@pytest.mark.parametrize("observation_id", [None, "memory-obs-1"])
+def test_record_memory_observation_appends_unverified_provenance(
+    observation_id: str | None,
+) -> None:
+    from continuum.storage.sqlite import SQLiteStorage
+
+    storage = SQLiteStorage(":memory:")
+    storage.create_run(Run(run_id="memory-run", goal="test"))
+
+    event = record_memory_observation(
+        storage,
+        "memory-run",
+        "sha256:memory-record",
+        "the remembered button says Accept",
+        observation_id=observation_id,
+    )
+
+    assert event.type == EventType.PERCEPTION_OBSERVED
+    assert event.source == Origin.EXTERNAL_AGENT
+    if observation_id is not None:
+        assert event.payload["observation_id"] == observation_id
+    else:
+        assert str(event.payload["observation_id"]).startswith("obs_")
+    assert event.payload["trust_level"] == "unverified"
+    assert event.payload["verifier"] == "memory_retrieval"
+    assert event.payload["q_vlm_model"] == "memory"
+    assert event.payload["content_hash"] == "sha256:memory-record"
+    assert event.payload["raw_claim"] == "the remembered button says Accept"
+    storage.close()
+
+
+def test_verify_observation_propagates_custom_model_and_contested_result() -> None:
+    observation = verify_observation(
+        "Accept",
+        "screenshot-hash",
+        dom_snapshot="button text='Decline'",
+        q_vlm_model="vision-model-v2",
+        dom_check=lambda _claim, _snapshot: False,
+        consensus_check=lambda _claim, _hash: False,
+    )
+
+    assert observation.trust_level == "contested"
+    assert observation.verifier == "dom+consensus"
+    assert observation.q_vlm_model == "vision-model-v2"
+
+
+def test_contested_user_instruction_does_not_trigger_environment_review() -> None:
+    gate = resolve_branch(_branch("low"), _obs("contested", source="user_instructed"))
+
+    assert gate.requires_review is False
+
+
+def test_verify_observation_uses_model_verifier_consensus() -> None:
+    obs = verify_observation(
+        "button visible",
+        "sha256:abc",
+        dom_snapshot="<button>button visible</button>",
+        model_verifier=_cli_agree_stub,
+    )
+    assert obs.trust_level == "verified"
+    assert obs.verifier == "dom+consensus"
+
+
+def test_malformed_model_reply_cannot_confirm_dom_observation() -> None:
+    prompts: list[str] = []
+
+    def malformed(prompt: str) -> str:
+        prompts.append(prompt)
+        return "not a verdict"
+
+    obs = verify_observation(
+        "Accept",
+        "sha256:abc",
+        dom_snapshot='button text="Accept"',
+        model_verifier=malformed,
+    )
+    assert len(prompts) == 1
+    assert obs.trust_level == "contested"
+    assert obs.verifier == "dom+consensus"

@@ -196,53 +196,9 @@ class RecoveryDecision:
 
     def render(self) -> str:
         """Human-readable multi-line rendering of the decision and contract."""
-        lines = [
-            "CONTINUUM RECOVERY",
-            "",
-            f"Run: {self.run_id}",
-            f"Checkpoint: v{self.contract.checkpoint_version}",
-            "",
-            "State validation:",
-        ]
-        for entry in self.validation.report.statuses:
-            mark = "[ok]" if entry.status is StateStatus.VALID else "[!!]"
-            label = entry.component.value.replace("_", " ")
-            identifier = f" {entry.component_id}" if entry.component_id else ""
-            detail = f" - {entry.detail}" if entry.detail else ""
-            rule = f" [rule:{entry.rule}]" if entry.rule else ""
-            lines.append(f"  {mark} {label}{identifier}{detail}{rule}")
+        from continuum.recovery.render import render_decision
 
-        if self.uncertain_actions:
-            lines.append("")
-            lines.append("Action ledger:")
-            for action in self.uncertain_actions:
-                lines.append(
-                    f"  [!!] {action.action_type}: outcome unknown (id {action.action_id[:14]})"
-                )
-        elif self.restored.from_checkpoint:
-            lines.append("")
-            lines.append("Action ledger:  [ok] no uncertain side effects")
-
-        lines += ["", f"Recovery decision: {self.mode.value.upper()}"]
-        for reason in self.rationale:
-            lines.append(f"  because {reason}")
-        # The risk observations that produced this verdict, alongside the prose
-        # rationale, so a reader can cite the event that triggered it (issue
-        # #1424). Absent when the decision came from drift or the ledger alone.
-        if self.contract.triggering_risks:
-            lines.append("Triggering risks:")
-            lines += [f"  {risk_id}" for risk_id in self.contract.triggering_risks]
-
-        if self.plan:
-            lines += ["", "Repairs required:", self.plan.render()]
-
-        permitted = self.next_allowed_action or (
-            "continue"
-            if self.mode is RecoveryMode.RESUME
-            else "none (settle the repairs above first)"
-        )
-        lines += ["", f"Next permitted action: {permitted}"]
-        return "\n".join(lines)
+        return render_decision(self, style="cli")
 
 
 class RecoveryEngine:
@@ -402,9 +358,25 @@ class RecoveryEngine:
             if _ev.source != Origin.HUMAN:
                 continue
 
+            raw_scope = _ev.payload.get("components")
+            if raw_scope is None:
+                raw_scope = _ev.payload.get("scope")
+            if not raw_scope or not isinstance(raw_scope, (str, list, tuple, set)):
+                tokens = ["goal", "progress"]
+            elif isinstance(raw_scope, str):
+                stripped = raw_scope.strip().lower()
+                tokens = [stripped] if stripped else []
+            else:
+                tokens = [
+                    (_c.strip() if isinstance(_c, str) else str(_c).strip()).lower()
+                    for _c in raw_scope
+                    if (_c.strip() if isinstance(_c, str) else _c is not None)
+                ]
+
             # A confirmation covers the registry digest it was recorded
             # against: if the operator changed a predicate afterwards, the old
-            # confirmation must not mask the new mismatch.
+            # confirmation must not mask the new mismatch. Non-pin components
+            # (goal, progress, etc.) remain unaffected by registry edits.
             conf_reg_digest = (
                 _ev.payload.get("registry_digest") if isinstance(_ev.payload, dict) else None
             )
@@ -419,36 +391,12 @@ class RecoveryEngine:
                     _ev.payload.get("predicate_digests") if isinstance(_ev.payload, dict) else None
                 )
                 if curr_reg is not None and curr_reg.digest != conf_reg_digest:
-                    # The registry changed after this confirmation, so it only
-                    # covers components whose predicate digest still matches.
-                    raw_scope = _ev.payload.get("components") or _ev.payload.get("scope")
-                    if isinstance(raw_scope, (list, tuple, set)):
-                        for _c in raw_scope:
-                            if isinstance(_c, str) and _c.lower() not in ("pin", "constraints"):
-                                spec = curr_reg.get(_c)
-                                if (
-                                    spec
-                                    and conf_pred_digests
-                                    and conf_pred_digests.get(_c) == spec.digest
-                                ):
-                                    confirmed_components.add(_c.strip().lower())
+                    for token in tokens:
+                        if _confirmed_across_registry_edit(token, curr_reg, conf_pred_digests):
+                            confirmed_components.add(token)
                     continue
 
-            raw_scope = _ev.payload.get("components")
-            if raw_scope is None:
-                raw_scope = _ev.payload.get("scope")
-            if not raw_scope:
-                confirmed_components.update(["goal", "progress"])
-            elif isinstance(raw_scope, str):
-                confirmed_components.add(raw_scope.strip().lower())
-            elif isinstance(raw_scope, (list, tuple, set)):
-                for _c in raw_scope:
-                    if isinstance(_c, str) and _c.strip():
-                        confirmed_components.add(_c.strip().lower())
-                    elif _c is not None:
-                        confirmed_components.add(str(_c).strip().lower())
-            else:
-                confirmed_components.update(["goal", "progress"])
+            confirmed_components.update(tokens)
 
         # Provenance N-hop staleness (issue #553): the shared archive-aware
         # fetch above feeds the validator so compaction does not launder it.
@@ -569,7 +517,9 @@ class RecoveryEngine:
                 budgets_file = Path(DEFAULT_BUDGETS_PATH)
                 if active_ledger is not None or budgets_file.exists():
                     loaded_budgets = load_budgets(budgets_file)
-                    active_budgets = loaded_budgets if (loaded_budgets or active_ledger is not None) else None
+                    active_budgets = (
+                        loaded_budgets if (loaded_budgets or active_ledger is not None) else None
+                    )
             except Exception:
                 active_budgets = None
 
@@ -869,7 +819,9 @@ class RecoveryEngine:
             plan=plan,
             reason=reason,
             scope=scope,
-            budget=self._budget_for(run_id, scope, plan, ledger=active_ledger, dependency_budgets=active_budgets),
+            budget=self._budget_for(
+                run_id, scope, plan, ledger=active_ledger, dependency_budgets=active_budgets
+            ),
             budget_notes=budget_notes,
             post_checkpoint_observations=observations.rows,
             liveness=liveness_section,
@@ -1443,3 +1395,27 @@ class RecoveryEngine:
             dict.fromkeys(reason for proposed, reason in proposals if proposed is mode)
         )
         return mode, rationale
+
+
+def _confirmed_across_registry_edit(
+    token: str,
+    curr_reg: Any,
+    conf_pred_digests: Any,
+) -> bool:
+    """Return whether a confirmed component token remains valid after a registry edit.
+
+    Blanket ``pin``/``constraints`` scopes are dropped. Constraint ids are
+    matched case-insensitively against ``curr_reg`` so mixed-case ids cannot
+    fall through as non-constraint components, and stay confirmed only when
+    their recorded predicate digest matches the current spec's canonical digest.
+    Non-pin components (``goal``, ``progress``, dependencies) stay confirmed.
+    """
+    if token in ("pin", "constraints"):
+        return False
+    spec = next((s for s in curr_reg if s.id.lower() == token), None)
+    if spec is None:
+        return True
+    if not isinstance(conf_pred_digests, dict):
+        return False
+    recorded = conf_pred_digests.get(spec.id)
+    return bool(recorded == spec.digest)
