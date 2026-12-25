@@ -521,3 +521,32 @@ def test_contested_user_instruction_does_not_trigger_environment_review() -> Non
     gate = resolve_branch(_branch("low"), _obs("contested", source="user_instructed"))
 
     assert gate.requires_review is False
+
+
+def test_verify_observation_uses_model_verifier_consensus() -> None:
+    obs = verify_observation(
+        "button visible",
+        "sha256:abc",
+        dom_snapshot="<button>button visible</button>",
+        model_verifier=_cli_agree_stub,
+    )
+    assert obs.trust_level == "verified"
+    assert obs.verifier == "dom+consensus"
+
+
+def test_malformed_model_reply_cannot_confirm_dom_observation() -> None:
+    prompts: list[str] = []
+
+    def malformed(prompt: str) -> str:
+        prompts.append(prompt)
+        return "not a verdict"
+
+    obs = verify_observation(
+        "Accept",
+        "sha256:abc",
+        dom_snapshot='button text="Accept"',
+        model_verifier=malformed,
+    )
+    assert len(prompts) == 1
+    assert obs.trust_level == "contested"
+    assert obs.verifier == "dom+consensus"
